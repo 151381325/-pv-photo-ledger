@@ -16,6 +16,15 @@ from app.services.photo_metadata import (
 from app.services.thumbnail_cache import ThumbnailCache
 
 
+def _safe_delete(cache: ThumbnailCache, photo_id: str, context: str) -> str | None:
+    """Best-effort cache delete.  Returns an error tag if delete fails, or None."""
+    try:
+        cache.delete(photo_id)
+    except Exception as exc:
+        return f"[清理异常({context}): {exc}]"
+    return None
+
+
 class ImportService:
     def __init__(self, database: Database, thumbnail_cache: ThumbnailCache) -> None:
         self._db = database
@@ -55,14 +64,15 @@ class ImportService:
 
             photo_id = uuid.uuid4().hex[:12]
 
+            # --- thumbnail creation ---
             try:
                 thumb_path = self._cache.create(photo_id, resolved)
             except Exception as exc:
-                # Clean up any partial file
-                self._cache.delete(photo_id)
-                failures.append(
-                    ImportFailure(path=resolved, reason=f"缩略图创建失败: {exc}")
-                )
+                cleanup_tag = _safe_delete(self._cache, photo_id, "缩略图创建失败后清理")
+                reason = f"缩略图创建失败: {exc}"
+                if cleanup_tag:
+                    reason += f" {cleanup_tag}"
+                failures.append(ImportFailure(path=resolved, reason=reason))
                 continue
 
             record = PhotoRecord(
@@ -84,16 +94,22 @@ class ImportService:
                 thumbnail_cache_path=thumb_path,
             )
 
+            # --- database insert ---
             try:
                 self._db.insert_photo(record)
             except sqlite3.IntegrityError:
-                # UNIQUE conflict on source_path → treat as skip
-                self._cache.delete(photo_id)
+                cleanup_tag = _safe_delete(self._cache, photo_id, "唯一冲突后清理")
+                reason = "已导入，已跳过"
+                if cleanup_tag:
+                    reason += f" {cleanup_tag}"
                 skipped.append(resolved)
                 continue
-            except Exception:
-                self._cache.delete(photo_id)
-                failures.append(ImportFailure(path=resolved, reason="数据库写入失败"))
+            except Exception as exc:
+                cleanup_tag = _safe_delete(self._cache, photo_id, "数据库写入失败后清理")
+                reason = f"数据库写入失败: {exc}"
+                if cleanup_tag:
+                    reason += f" {cleanup_tag}"
+                failures.append(ImportFailure(path=resolved, reason=reason))
                 continue
 
             # Re-read from DB to get canonical timestamps

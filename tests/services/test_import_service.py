@@ -219,14 +219,11 @@ class TestDbWriteFailureCleanup:
         _make_jpeg(src)
         original_bytes = src.read_bytes()
 
-        # Also create a pre-existing thumbnail from a prior import
+        # Pre-existing thumbnail from a prior import
         existing_thumb_dir = cache_root
         existing_thumb_dir.mkdir(parents=True, exist_ok=True)
         existing_thumb = existing_thumb_dir / "existing.jpg"
         _make_jpeg(existing_thumb, 100, 100)
-
-        # Spy DB that raises on insert_photo
-        calls = []
 
         class SpyDB:
             def __init__(self, real_db):
@@ -236,7 +233,6 @@ class TestDbWriteFailureCleanup:
                 return self._real.list_photos()
 
             def insert_photo(self, record):
-                calls.append(("insert", record.id))
                 raise RuntimeError("simulated DB write failure")
 
             def close(self):
@@ -246,23 +242,15 @@ class TestDbWriteFailureCleanup:
         svc = ImportService(spy_db, cache)
         result = svc.import_paths((src,))
 
-        # Must be in failures
         assert len(result.failures) == 1
         assert len(result.imported) == 0
         assert len(result.skipped) == 0
-
-        # Source must be intact
         assert src.read_bytes() == original_bytes
 
-        # The thumbnail that was created during the failed import must be gone
-        # We can't know the exact photo_id, but verify no new thumbnails
-        # exist beyond the pre-existing one
-        thumb_files = list(cache_root.glob("*.jpg"))
         # Only the pre-existing thumbnail should remain
+        thumb_files = list(cache_root.glob("*.jpg"))
         assert len(thumb_files) == 1
         assert thumb_files[0].name == "existing.jpg"
-
-        # The existing thumbnail must be untouched
         assert existing_thumb.exists()
 
         db.close()
@@ -281,17 +269,16 @@ class TestDbWriteFailureCleanup:
         original1 = src1.read_bytes()
         original2 = src2.read_bytes()
 
-        # Create a real cache and wrap it with a spy that fails on create
-        # for a specific source path
         real_create = cache.create
         fail_path = src2.resolve()
+        partial_files: list[Path] = []
 
         def failing_create(photo_id, source_path):
             if source_path.resolve() == fail_path:
-                # Simulate partial write: create a dummy file first
                 thumb = cache_root / f"{photo_id}.jpg"
                 thumb.parent.mkdir(parents=True, exist_ok=True)
                 thumb.write_bytes(b"partial")
+                partial_files.append(thumb)
                 raise OSError("simulated thumbnail write failure")
             return real_create(photo_id, source_path)
 
@@ -300,11 +287,13 @@ class TestDbWriteFailureCleanup:
         svc = ImportService(db, cache)
         result = svc.import_paths((src1, src2))
 
-        # src1 should succeed
         assert len(result.imported) == 1
-        # src2 should be in failures
         assert len(result.failures) == 1
         assert "缩略图" in result.failures[0].reason
+
+        # Partial thumbnail must be deleted
+        assert len(partial_files) == 1
+        assert not partial_files[0].exists(), "partial thumbnail was not cleaned up"
 
         # Both sources intact
         assert src1.read_bytes() == original1
@@ -312,6 +301,130 @@ class TestDbWriteFailureCleanup:
 
         # Only 1 record in DB
         assert len(db.list_photos()) == 1
+        db.close()
+
+    def test_failed_photo_before_successful_still_imports_rest(self, tmp_path: Path):
+        """A failed photo (position 0) must not prevent subsequent photos from importing."""
+        db = Database.open(tmp_path / "ledger.db")
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        bad = tmp_path / "bad.jpg"
+        good1 = tmp_path / "good1.JPG"
+        good2 = tmp_path / "good2.JPG"
+        _make_corrupted(bad)
+        _make_jpeg(good1)
+        _make_jpeg(good2)
+
+        svc = ImportService(db, cache)
+        result = svc.import_paths((bad, good1, good2))
+
+        assert len(result.failures) == 1
+        assert result.failures[0].path == bad.resolve()
+        assert len(result.imported) == 2
+        assert len(db.list_photos()) == 2
+        db.close()
+
+    def test_delete_fails_does_not_escape_import_paths(self, tmp_path: Path):
+        """When cache.create fails AND cache.delete also raises, the exception
+        must not escape; subsequent photos must still be processed."""
+        db = Database.open(tmp_path / "ledger.db")
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        bad_thumb = tmp_path / "bad_thumb.JPG"
+        good = tmp_path / "good.JPG"
+        _make_jpeg(bad_thumb)
+        _make_jpeg(good)
+        original_bad = bad_thumb.read_bytes()
+        original_good = good.read_bytes()
+
+        fail_path = bad_thumb.resolve()
+        real_create = cache.create
+
+        def failing_create(photo_id, source_path):
+            if source_path.resolve() == fail_path:
+                raise OSError("simulated create failure")
+            return real_create(photo_id, source_path)
+
+        cache.create = failing_create  # type: ignore[method-assign]
+
+        # Make delete raise for any call
+        def failing_delete(photo_id):
+            raise PermissionError("simulated delete failure")
+
+        cache.delete = failing_delete  # type: ignore[method-assign]
+
+        svc = ImportService(db, cache)
+        # Must not raise
+        result = svc.import_paths((bad_thumb, good))
+
+        # bad_thumb → failures, good → imported
+        assert len(result.failures) == 1
+        assert "缩略图" in result.failures[0].reason
+        assert len(result.imported) == 1
+        assert result.imported[0].source_path == good.resolve()
+
+        # Both sources intact
+        assert bad_thumb.read_bytes() == original_bad
+        assert good.read_bytes() == original_good
+
+        # Only good photo in DB
+        assert len(db.list_photos()) == 1
+        db.close()
+
+    def test_db_fail_and_delete_fail_does_not_escape(self, tmp_path: Path):
+        """When DB insert fails AND cache.delete also raises, the exception
+        must not escape; subsequent photos must still be processed."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        bad_db = tmp_path / "bad_db.JPG"
+        good = tmp_path / "good.JPG"
+        _make_jpeg(bad_db)
+        _make_jpeg(good)
+        original_bad = bad_db.read_bytes()
+        original_good = good.read_bytes()
+
+        fail_path = bad_db.resolve()
+
+        class SpyDB:
+            def __init__(self, real_db):
+                self._real = real_db
+
+            def list_photos(self):
+                return self._real.list_photos()
+
+            def insert_photo(self, record):
+                if record.source_path == fail_path:
+                    raise RuntimeError("simulated DB write failure")
+                return self._real.insert_photo(record)
+
+            def close(self):
+                self._real.close()
+
+        # Make delete raise
+        def failing_delete(photo_id):
+            raise PermissionError("simulated delete failure")
+
+        cache.delete = failing_delete  # type: ignore[method-assign]
+
+        spy_db = SpyDB(db)
+        svc = ImportService(spy_db, cache)
+        # Must not raise
+        result = svc.import_paths((bad_db, good))
+
+        # bad_db → failures
+        assert len(result.failures) >= 1
+        # good → imported
+        assert len(result.imported) == 1
+        assert result.imported[0].source_path == good.resolve()
+
+        # Both sources intact
+        assert bad_db.read_bytes() == original_bad
+        assert good.read_bytes() == original_good
         db.close()
 
 

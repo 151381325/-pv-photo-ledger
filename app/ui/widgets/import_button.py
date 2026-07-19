@@ -58,5 +58,4 @@ class ImportButton(QPushButton):
                 f"失败 {len(result.failures)}"
             )
 
-        if result.imported:
-            self.imported.emit(result.imported)
+        self.imported.emit(result.imported)

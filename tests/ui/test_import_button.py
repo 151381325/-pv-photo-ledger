@@ -121,8 +121,8 @@ class TestImportButtonContract:
         assert "跳过 1" in text
         assert "失败 1" in text
 
-    def test_button_resets_text_after_display(self, qtbot, monkeypatch):
-        """Button text restored to '导入照片' after showing counts briefly."""
+    def test_button_text_unchanged_for_empty_result(self, qtbot, monkeypatch):
+        """Button text stays '导入照片' when result has zero total items."""
         result = _fake_import_result()
 
         btn = ImportButton(import_service=lambda paths: result)
@@ -136,3 +136,24 @@ class TestImportButtonContract:
         btn.click()
 
         assert btn.text() == original
+
+    def test_emits_empty_tuple_when_all_skipped_or_failed(self, qtbot, monkeypatch):
+        """imported signal must emit an empty tuple when nothing was imported."""
+        result = _fake_import_result(
+            skipped=(Path("/skip.jpg"),),
+            failures=(ImportFailure(Path("/bad.jpg"), "err"),),
+        )
+        emitted = []
+
+        btn = ImportButton(import_service=lambda paths: result)
+        qtbot.addWidget(btn)
+        btn.imported.connect(lambda records: emitted.append(records))
+
+        monkeypatch.setattr(
+            "app.ui.widgets.import_button.QFileDialog.getOpenFileNames",
+            lambda *a, **kw: (["x.jpg"], ""),
+        )
+        btn.click()
+
+        assert len(emitted) == 1
+        assert emitted[0] == ()
