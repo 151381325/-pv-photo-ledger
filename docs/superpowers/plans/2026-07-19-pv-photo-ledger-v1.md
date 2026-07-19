@@ -1,1070 +1,721 @@
-# 光伏施工照片台账 V1 Implementation Plan
+# 光伏施工照片台账 Python V1 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (- [ ]) syntax for tracking.
 
-**Goal:** 构建一款仅支持 Windows 的本地桌面应用，批量导入施工照片、编辑台账、复制归档并导出 Excel。
+**Goal:** 使用 Python 3.12 和 PySide6 构建仅支持 Windows 的本地施工照片台账 App，完成批量导入、编辑、复制归档与 Excel 导出。
 
-**Architecture:** React/TypeScript 负责照片网格、批量编辑、筛选和 Excel 工作簿生成；Tauri 2/Rust 负责系统文件对话框之外的本地文件验证、EXIF、缩略图、SQLite 和安全复制。前后端仅通过显式 Tauri commands 交换 camelCase DTO，原始照片永不被移动、改写或删除。
+**Architecture:** PySide6 Qt Widgets 负责桌面界面，独立服务模块负责照片、文件名、归档和 Excel，sqlite3 负责本地持久化。所有耗时文件操作通过 Qt 线程池运行；原始照片只读，任何归档和导出都使用不覆盖的排他目标。
 
-**Tech Stack:** Tauri 2、React 19、TypeScript、Vite、Rust stable-msvc、rusqlite bundled、image、kamadak-exif、SheetJS、Vitest、Testing Library
+**Tech Stack:** Python 3.12.10、uv、PySide6、sqlite3、Pillow、openpyxl、pytest、pytest-qt、ruff、PyInstaller onedir
 
 ## Global Constraints
 
-- 仅支持 Windows 10/11 x64，应用标识固定为 com.pvphotoledger.app。
-- 使用 Tauri 2；Rust 必须使用 stable-msvc 工具链。
-- 当前电脑 Node.js 26.3.0、npm 11.16.0 和 WebView2 150.0.4078.83 已可用；PowerShell 中统一调用 npm.cmd，禁止修改系统执行策略。
-- Rust/Cargo 当前未安装；执行 Task 1 前须获得用户对安装 Rust 和必要 Microsoft C++ Build Tools 的明确许可。
-- 首版仅支持 JPEG、JPG、PNG。
-- 原始照片只读；归档只复制，不移动、不删除、不改写。
-- 文件重名自动追加递增序号，禁止静默覆盖。
+- 仅支持 Windows 10/11 x64。
+- 固定 Python >=3.12,<3.13，使用已安装的 Python 3.12.10，不使用 Python 3.14。
+- 使用项目本地 .venv；禁止向系统 Python 安装项目依赖。
+- 使用 uv 0.11.19 管理 pyproject.toml、.venv 和 uv.lock。
+- V1 仅支持 JPEG、JPG、PNG。
+- 原始照片只读；归档只使用 shutil.copy2，禁止 move、rename、unlink、remove 处理源照片。
+- 重名目标自动追加递增序号；数据库、归档和 Excel 都不得静默覆盖。
 - SQLite 只保存台账、路径和设置，不保存原图二进制。
-- 所有业务数据保存在本机，不发起业务网络请求。
-- .claude/settings.local.json 不提交，不包含账号、密码、Token 或密钥。
-- 每个任务只暂存其 Files 列出的文件；提交前必须检查 git diff --cached --name-only，避免带入 D:\Aicoding 中其他项目的改动。
+- 所有业务数据保存在本机，不添加上传、遥测、登录或业务网络请求。
+- 所有测试文件只在 pytest tmp_path 中创建和删除。
+- .claude/settings.local.json、.venv、数据库、缩略图缓存和打包输出不得提交。
+- uv.lock、pyproject.toml、.python-version 和 PyInstaller spec 必须提交。
+- 每个任务先写失败测试，再写最小实现；每次提交前检查暂存列表。
 
 ---
 
 ## File Structure
 
-- CLAUDE.md：Claude Code 的产品边界、开发规则和验证命令。
-- .claude/settings.local.json：本机 Claude Code 最小权限。
-- .gitignore：忽略本机设置、依赖、构建产物、数据库和缩略图缓存。
-- package.json：前端依赖与 npm 脚本。
-- src/domain/photo.ts：前端领域类型和 Tauri command 接口。
-- src/lib/tauri.ts：invoke 封装；组件不直接调用 invoke。
-- src/features/import/：导入按钮、结果提示和导入状态。
-- src/features/ledger/：照片网格、列表、选择、编辑和筛选。
-- src/features/archive/：归档确认、进度和结果。
-- src/features/export/：Excel 字段映射、排序和工作簿生成。
-- src/App.tsx：只负责页面布局与模块组合。
-- src-tauri/src/domain.rs：Rust DTO 和数据库行映射。
-- src-tauri/src/database.rs：连接、迁移和台账 CRUD。
-- src-tauri/src/file_metadata.rs：格式验证、EXIF、文件大小和图片尺寸。
-- src-tauri/src/thumbnail_cache.rs：在 Windows 应用缓存目录生成、读取和删除缩略图；不改写源照片。
-- src-tauri/src/file_naming.rs：Windows 合法路径段和唯一文件名。
-- src-tauri/src/archive_service.rs：安全复制和逐项结果。
-- src-tauri/src/commands.rs：薄 Tauri command 层。
-- src-tauri/src/lib.rs：应用初始化和命令注册。
-- src-tauri/migrations/001_initial.sql：首版数据库结构。
-- tests/：前端单元与组件测试。
-- src-tauri/src/*_tests.rs：Rust 单元测试与临时目录集成测试。
+- pyproject.toml：Python版本、依赖和 pytest/ruff 配置。
+- .python-version：固定 3.12。
+- app/main.py：QApplication 和主窗口入口。
+- app/domain/models.py：枚举、PhotoRecord、PhotoPatch 和批次结果。
+- app/db/database.py：SQLite 连接、迁移和 CRUD。
+- app/services/photo_metadata.py：扩展名白名单、Pillow 验证、尺寸和 EXIF。
+- app/services/thumbnail_cache.py：缩略图缓存。
+- app/services/import_service.py：批量导入编排。
+- app/services/file_naming.py：Windows 合法路径和唯一名称。
+- app/services/archive_service.py：只复制归档。
+- app/services/excel_export.py：openpyxl 台账导出。
+- app/ui/main_window.py：主布局与模块组合。
+- app/ui/widgets/：导入、筛选、照片网格、表格和编辑器。
+- app/ui/workers.py：QRunnable、信号和线程池适配。
+- tests/：按 app 模块镜像组织测试。
+- packaging/pv-photo-ledger.spec：PyInstaller onedir 配置。
+- docs/USER_GUIDE.md：用户操作和数据安全说明。
+- docs/ACCEPTANCE.md：Windows 验收记录。
 
 ---
 
-### Task 1: 建立可运行的 Tauri 项目与 Claude Code 规则
+### Task 1: 建立 Python 3.12、PySide6 和测试空壳
 
 **Files:**
-- Create: CLAUDE.md
-- Create: .claude/settings.local.json
-- Create: .gitignore
-- Create: package.json
-- Create: index.html
-- Create: tsconfig.json
-- Create: vite.config.ts
-- Create: src/main.tsx
-- Create: src/App.tsx
-- Create: src/styles.css
-- Create: src/App.test.tsx
-- Create: src-tauri/Cargo.toml
-- Create: src-tauri/build.rs
-- Create: src-tauri/tauri.conf.json
-- Create: src-tauri/capabilities/default.json
-- Create: src-tauri/src/main.rs
-- Create: src-tauri/src/lib.rs
+- Create: .python-version
+- Create: pyproject.toml
+- Create: uv.lock
+- Create: app/__init__.py
+- Create: app/main.py
+- Create: app/ui/__init__.py
+- Create: app/ui/main_window.py
+- Create: tests/test_main_window.py
+- Modify: .gitignore
 
 **Interfaces:**
-- Consumes: Windows、WebView2、Node.js 26.3.0、npm.cmd 11.16.0；用户批准后安装的 Rust stable-msvc。
-- Produces: npm.cmd run test、npm.cmd run build、npm.cmd run tauri dev 和 cargo test 可运行的空壳应用。
+- Consumes: Python 3.12.10 与 uv 0.11.19。
+- Produces: uv run pytest、uv run ruff check .、uv run python -m app.main 可运行的空壳应用。
 
-- [ ] **Step 1: 安装并验证 Windows 编译前置**
+- [ ] **Step 1: 写 Python 项目配置**
 
-先请求用户批准安装；得到批准后执行：
+.python-version：
 
-~~~powershell
-winget install --id Rustlang.Rustup --source winget
-rustup default stable-msvc
-rustc --version
-cargo --version
+~~~text
+3.12
 ~~~
 
-Expected: rustc 和 cargo 均输出版本；默认 host 以 pc-windows-msvc 结尾。若 Tauri 构建报告缺少 link.exe，再通过 Visual Studio Installer 安装 Desktop development with C++，不要静默安装额外工作负载。
-
-- [ ] **Step 2: 写入项目规则和最小权限**
-
-CLAUDE.md 使用以下完整内容：
-
-~~~markdown
-# 光伏施工照片台账
-
-## 产品范围
-
-这是仅支持 Windows 的本地桌面应用。V1 只实现：批量导入 JPEG/JPG/PNG、编辑照片台账、筛选、复制归档、规范重命名和导出 Excel。
-
-## 技术栈
-
-Tauri 2、React、TypeScript、Vite、Rust stable-msvc、SQLite、SheetJS、Vitest。
-
-## 不可违反的文件安全规则
-
-- 原始照片只读。
-- 归档只能复制，禁止移动、删除或改写原始照片。
-- 任何复制不得覆盖已有文件；重名时生成递增序号。
-- 测试只能操作系统临时目录内由测试创建的文件。
-- 不访问项目目录外文件，除非用户通过应用文件选择器明确选择。
-- 不添加云上传、遥测、登录或业务网络请求。
-
-## 开发规则
-
-- 先写失败测试，再写最小实现。
-- React 组件不直接调用 Tauri invoke，统一经 src/lib/tauri.ts。
-- Rust command 只做参数转换和调用服务；文件与数据库逻辑放在独立模块。
-- DTO 在 Rust 使用 serde rename_all = camelCase，与 TypeScript 字段完全一致。
-- 保持文件职责单一，不在 App.tsx 堆积业务逻辑。
-- 不修改 D:\Aicoding 下其他项目。
-- 不执行 git reset --hard、git clean、git push、删除分支或递归删除。
-
-## 验证命令
-
-- npm.cmd run test
-- npm.cmd run build
-- cargo test --manifest-path src-tauri/Cargo.toml
-- npm.cmd run tauri build
-~~~
-
-.claude/settings.local.json 使用以下内容：
-
-~~~json
-{
-  "permissions": {
-    "defaultMode": "default",
-    "allow": [
-      "Read",
-      "Glob",
-      "Grep",
-      "Edit",
-      "Write",
-      "Bash(npm.cmd run test:*)",
-      "Bash(npm.cmd run build:*)",
-      "Bash(npm.cmd run tauri:*)",
-      "Bash(cargo test:*)",
-      "Bash(cargo check:*)",
-      "Bash(git status:*)",
-      "Bash(git diff:*)",
-      "Bash(git log:*)"
-    ],
-    "deny": [
-      "Bash(git push:*)",
-      "Bash(git reset:*)",
-      "Bash(git clean:*)",
-      "Bash(git branch -D:*)",
-      "Bash(rm:*)",
-      "Bash(del:*)",
-      "Bash(Remove-Item:*)"
-    ]
-  }
-}
-~~~
-
-.gitignore 至少包含：
-
-~~~gitignore
-node_modules/
-dist/
-src-tauri/target/
-.claude/settings.local.json
-*.db
-*.db-shm
-*.db-wal
-thumbnail-cache/
-.DS_Store
-~~~
-
-验证 JSON：
-
-~~~powershell
-Get-Content -Raw .claude\settings.local.json | ConvertFrom-Json | Out-Null
-git check-ignore .claude/settings.local.json
-~~~
-
-Expected: JSON 无错误，git check-ignore 输出 .claude/settings.local.json。
-
-- [ ] **Step 3: 写失败的应用外壳测试**
-
-src/App.test.tsx：
-
-~~~tsx
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import App from "./App";
-
-describe("App", () => {
-  it("shows the product title and import action", () => {
-    render(<App />);
-    expect(screen.getByRole("heading", { name: "光伏施工照片台账" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "导入照片" })).toBeInTheDocument();
-  });
-});
-~~~
-
-执行：
-
-~~~powershell
-npm.cmd run test -- --run
-~~~
-
-Expected: FAIL，因为 package.json 和 App 尚未完成。
-
-- [ ] **Step 4: 创建最小可运行外壳**
-
-package.json：
-
-~~~json
-{
-  "name": "pv-photo-ledger",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
-    "test": "vitest",
-    "tauri": "tauri"
-  },
-  "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
-    "@tauri-apps/plugin-dialog": "^2.0.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "xlsx": "^0.18.5"
-  },
-  "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0",
-    "@testing-library/jest-dom": "^6.0.0",
-    "@testing-library/react": "^16.0.0",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.0.0",
-    "jsdom": "^26.0.0",
-    "typescript": "^5.0.0",
-    "vite": "^7.0.0",
-    "vitest": "^3.0.0"
-  }
-}
-~~~
-
-src/App.tsx：
-
-~~~tsx
-export default function App() {
-  return (
-    <main className="app-shell">
-      <header>
-        <h1>光伏施工照片台账</h1>
-        <button type="button">导入照片</button>
-      </header>
-      <section aria-label="照片台账">
-        <p>选择施工照片开始整理。</p>
-      </section>
-    </main>
-  );
-}
-~~~
-
-src/main.tsx：
-
-~~~tsx
-import React from "react";
-import ReactDOM from "react-dom/client";
-import App from "./App";
-import "./styles.css";
-
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode><App /></React.StrictMode>,
-);
-~~~
-
-src-tauri/src/main.rs：
-
-~~~rust
-fn main() {
-    pv_photo_ledger_lib::run();
-}
-~~~
-
-src-tauri/src/lib.rs：
-
-~~~rust
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .run(tauri::generate_context!())
-        .expect("failed to run pv photo ledger");
-}
-~~~
-
-src-tauri/Cargo.toml 的运行依赖固定包含：
+pyproject.toml：
 
 ~~~toml
-[package]
+[project]
 name = "pv-photo-ledger"
 version = "0.1.0"
 description = "Windows photovoltaic construction photo ledger"
-edition = "2021"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "openpyxl>=3.1,<4",
+  "pillow>=11,<13",
+  "pyside6>=6.11,<6.12",
+]
 
-[lib]
-name = "pv_photo_ledger_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+[dependency-groups]
+dev = [
+  "pyinstaller>=6.21,<7",
+  "pytest>=8,<10",
+  "pytest-qt>=4.5,<5",
+  "ruff>=0.12,<1",
+]
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
+[tool.uv]
+package = false
 
-[dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rusqlite = { version = "0.40", features = ["bundled"] }
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-image = "0.25"
-kamadak-exif = "0.6"
-base64 = "0.22"
-thiserror = "2"
+[tool.pytest.ini_options]
+qt_api = "pyside6"
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
 ~~~
 
-安装和验证：
+创建环境：
 
 ~~~powershell
-npm.cmd install
-npm.cmd run test -- --run
-npm.cmd run build
-cargo check --manifest-path src-tauri/Cargo.toml
+uv venv --python "C:\Users\luo_w\AppData\Local\Programs\Python\Python312\python.exe"
+uv sync
 ~~~
 
-Expected: 全部退出码 0；测试 1 passed；dist 生成；Cargo check 完成。
+Expected: .venv 创建，uv.lock 生成，uv run python --version 输出 Python 3.12.10。
 
-- [ ] **Step 5: 提交项目外壳**
+- [ ] **Step 2: 写失败的主窗口测试**
+
+tests/test_main_window.py：
+
+~~~python
+from app.ui.main_window import MainWindow
+
+
+def test_main_window_shows_title_and_import_button(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+
+    assert window.windowTitle() == "光伏施工照片台账"
+    assert window.import_button.text() == "导入照片"
+~~~
+
+执行：
 
 ~~~powershell
-git add -- pv-photo-ledger/CLAUDE.md pv-photo-ledger/.gitignore pv-photo-ledger/package.json pv-photo-ledger/package-lock.json pv-photo-ledger/index.html pv-photo-ledger/tsconfig.json pv-photo-ledger/vite.config.ts pv-photo-ledger/src pv-photo-ledger/src-tauri
+uv run pytest tests/test_main_window.py -q
+~~~
+
+Expected: FAIL，MainWindow 尚不存在。
+
+- [ ] **Step 3: 实现最小窗口**
+
+app/ui/main_window.py：
+
+~~~python
+from PySide6.QtWidgets import (
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("光伏施工照片台账")
+        self.resize(1280, 800)
+
+        self.import_button = QPushButton("导入照片")
+        empty_label = QLabel("选择施工照片开始整理。")
+
+        layout = QVBoxLayout()
+        layout.addWidget(self.import_button)
+        layout.addWidget(empty_label)
+        layout.addStretch()
+
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+~~~
+
+app/main.py：
+
+~~~python
+import sys
+
+from PySide6.QtWidgets import QApplication
+
+from app.ui.main_window import MainWindow
+
+
+def main() -> int:
+    application = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    return application.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+~~~
+
+- [ ] **Step 4: 验证空壳**
+
+~~~powershell
+uv run pytest -q
+uv run ruff check .
+uv run python -m compileall -q app
+~~~
+
+Expected: 测试通过，ruff 无错误，compileall 退出码 0。手工运行 uv run python -m app.main，确认窗口出现后由用户正常关闭。
+
+- [ ] **Step 5: 提交空壳**
+
+~~~powershell
+git add -- .python-version pyproject.toml uv.lock .gitignore app tests
 git diff --cached --name-only
-git commit -m "chore: scaffold PV photo ledger desktop app"
+git commit -m "chore: scaffold Python photo ledger app"
 ~~~
 
-Expected: 暂存列表不包含 .claude/settings.local.json，也不包含 pv-photo-ledger 以外路径。
+Expected: 暂存列表不含 .venv、.claude/settings.local.json 或任何数据库。
 
 ---
 
-### Task 2: 建立照片领域模型与 SQLite 持久化
+### Task 2: 建立领域模型、应用路径和 SQLite 持久化
 
 **Files:**
-- Create: src/domain/photo.ts
-- Create: src/lib/tauri.ts
-- Create: src-tauri/migrations/001_initial.sql
-- Create: src-tauri/src/domain.rs
-- Create: src-tauri/src/database.rs
-- Create: src-tauri/src/database_tests.rs
-- Modify: src-tauri/src/lib.rs
+- Create: app/domain/__init__.py
+- Create: app/domain/models.py
+- Create: app/db/__init__.py
+- Create: app/db/database.py
+- Create: app/platform_paths.py
+- Create: tests/domain/test_models.py
+- Create: tests/db/test_database.py
+- Modify: app/main.py
 
 **Interfaces:**
-- Consumes: Tauri AppHandle 和 Windows app_data_dir。
-- Produces: PhotoRecord、PhotoPatch、list_photos()、update_photo(id, patch)、batch_update(ids, patch)、delete_photo(id)；Rust Database::open、insert_photo、list_photos、update_photo、batch_update、delete_photo。
+- Consumes: pathlib.Path 和 QStandardPaths。
+- Produces: PhotoRecord、PhotoPatch、Database.open、insert_photo、list_photos、update_photo、batch_update、delete_photo。
 
-- [ ] **Step 1: 写数据库失败测试**
+- [ ] **Step 1: 写模型与数据库失败测试**
 
-src-tauri/src/database_tests.rs 定义三个测试：首次迁移后 photos 表存在；插入后重开数据库仍可读取；batch_update 只修改 patch 中 Some 的字段。测试数据库必须位于 tempfile::tempdir()，Cargo.toml 增加 dev-dependency tempfile = "3"。
+models 测试确认 PhotoPatch 未设置字段为 None；数据库测试确认首次建表、source_path 唯一、重开恢复和批量更新不覆盖 description。
 
-核心断言：
+~~~python
+def test_batch_update_preserves_unset_description(tmp_path, sample_photo):
+    database = Database.open(tmp_path / "ledger.db")
+    database.insert_photo(sample_photo)
 
-~~~rust
-#[test]
-fn batch_update_preserves_unset_description() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(dir.path().join("ledger.db")).unwrap();
-    let photo = sample_photo("a.jpg", "现场原始说明");
-    db.insert_photo(&photo).unwrap();
+    database.batch_update(
+        [sample_photo.id],
+        PhotoPatch(project_name="毛坝子光伏项目", process="支架安装"),
+    )
 
-    db.batch_update(
-        &[photo.id.clone()],
-        &PhotoPatch {
-            project_name: Some("毛坝子光伏项目".into()),
-            description: None,
-            ..PhotoPatch::default()
-        },
-    ).unwrap();
-
-    let saved = db.list_photos().unwrap().remove(0);
-    assert_eq!(saved.project_name, "毛坝子光伏项目");
-    assert_eq!(saved.description, "现场原始说明");
-}
+    saved = database.list_photos()[0]
+    assert saved.project_name == "毛坝子光伏项目"
+    assert saved.process == "支架安装"
+    assert saved.description == "现场原始说明"
 ~~~
 
 执行：
 
 ~~~powershell
-cargo test --manifest-path src-tauri/Cargo.toml database_tests
+uv run pytest tests/domain tests/db -q
 ~~~
 
-Expected: FAIL，因为 Database、PhotoRecord 和 PhotoPatch 尚不存在。
+Expected: FAIL，模型和数据库尚不存在。
 
-- [ ] **Step 2: 实现迁移和领域类型**
+- [ ] **Step 2: 实现领域类型**
 
-001_initial.sql 明确定义 photos 表、source_path 唯一约束及常用筛选索引：
+app/domain/models.py 定义：
 
-~~~sql
-CREATE TABLE IF NOT EXISTS photos (
-  id TEXT PRIMARY KEY,
-  sequence INTEGER NOT NULL,
-  captured_at TEXT NOT NULL,
-  captured_at_source TEXT NOT NULL CHECK(captured_at_source IN ('exif', 'fileModified')),
-  project_name TEXT NOT NULL DEFAULT '',
-  area TEXT NOT NULL DEFAULT '',
-  array_name TEXT NOT NULL DEFAULT '',
-  process TEXT NOT NULL DEFAULT '',
-  contractor TEXT NOT NULL DEFAULT '',
-  description TEXT NOT NULL DEFAULT '',
-  original_file_name TEXT NOT NULL,
-  file_size INTEGER NOT NULL,
-  width INTEGER NOT NULL,
-  height INTEGER NOT NULL,
-  thumbnail_cache_path TEXT NOT NULL,
-  new_file_name TEXT NOT NULL DEFAULT '',
-  source_path TEXT NOT NULL UNIQUE,
-  archived_path TEXT,
-  notes TEXT NOT NULL DEFAULT '',
-  archive_status TEXT NOT NULL DEFAULT 'pending' CHECK(archive_status IN ('pending', 'archived', 'missing', 'failed')),
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_photos_captured_at ON photos(captured_at);
-CREATE INDEX IF NOT EXISTS idx_photos_filters ON photos(project_name, area, array_name, process);
+~~~python
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+
+class CapturedAtSource(StrEnum):
+    EXIF = "exif"
+    FILE_MODIFIED = "fileModified"
+
+
+class ArchiveStatus(StrEnum):
+    PENDING = "pending"
+    ARCHIVED = "archived"
+    MISSING = "missing"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class PhotoRecord:
+    id: str
+    sequence: int
+    captured_at: str
+    captured_at_source: CapturedAtSource
+    project_name: str
+    area: str
+    array_name: str
+    process: str
+    contractor: str
+    description: str
+    original_file_name: str
+    file_size: int
+    width: int
+    height: int
+    source_path: Path
+    thumbnail_cache_path: Path
+    new_file_name: str = ""
+    archived_path: Path | None = None
+    notes: str = ""
+    archive_status: ArchiveStatus = ArchiveStatus.PENDING
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PhotoPatch:
+    captured_at: str | None = None
+    project_name: str | None = None
+    area: str | None = None
+    array_name: str | None = None
+    process: str | None = None
+    contractor: str | None = None
+    description: str | None = None
+    notes: str | None = None
 ~~~
 
-domain.rs 中所有前端 DTO 使用：
+另定义 ImportFailure、ImportResult、ArchiveItemResult 和 ArchiveBatchResult，批次结果使用不可变 tuple，失败项包含 path 与 reason。
 
-~~~rust
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PhotoRecord {
-    pub id: String,
-    pub sequence: i64,
-    pub captured_at: String,
-    pub captured_at_source: CapturedAtSource,
-    pub project_name: String,
-    pub area: String,
-    pub array_name: String,
-    pub process: String,
-    pub contractor: String,
-    pub description: String,
-    pub original_file_name: String,
-    pub file_size: i64,
-    pub width: u32,
-    pub height: u32,
-    pub thumbnail_data_url: Option<String>,
-    pub new_file_name: String,
-    pub source_path: String,
-    pub archived_path: Option<String>,
-    pub notes: String,
-    pub archive_status: ArchiveStatus,
-    pub created_at: String,
-    pub updated_at: String,
-}
+- [ ] **Step 3: 实现数据库和应用路径**
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PhotoPatch {
-    pub captured_at: Option<String>,
-    pub project_name: Option<String>,
-    pub area: Option<String>,
-    pub array_name: Option<String>,
-    pub process: Option<String>,
-    pub contractor: Option<String>,
-    pub description: Option<String>,
-    pub notes: Option<String>,
-}
-~~~
+platform_paths.py 使用 QStandardPaths.writableLocation(AppDataLocation/CacheLocation)，为空时抛出明确 RuntimeError。Database.open 接收显式 Path，创建父目录后连接 SQLite，设置 row_factory、foreign_keys、busy_timeout 和 WAL。
 
-domain.rs 另定义不序列化给前端的 StoredPhotoRecord，它包含与 PhotoRecord 相同的持久化字段并以 thumbnail_cache_path: String 取代 thumbnail_data_url。Database 的 insert/list/update/batch_update 使用 StoredPhotoRecord；commands.rs 读取缓存后通过 PhotoRecord::from_stored(stored, thumbnail_data_url) 转成前端 DTO，避免数据库层依赖缩略图编码。
+photos 表包含设计规格中的全部字段；source_path 使用 COLLATE NOCASE UNIQUE。所有写操作使用 with connection 事务和参数化 SQL。batch_update 只拼接 PhotoPatch 中非 None 的允许字段；字段为空字符串表示用户明确清空。
 
-src/domain/photo.ts 必须与 Rust 序列化字段一致：
+delete_photo 返回被删除记录的 thumbnail_cache_path，数据库层不删除任何文件。
 
-~~~ts
-export type CapturedAtSource = "exif" | "fileModified";
-export type ArchiveStatus = "pending" | "archived" | "missing" | "failed";
-
-export interface PhotoRecord {
-  id: string;
-  sequence: number;
-  capturedAt: string;
-  capturedAtSource: CapturedAtSource;
-  projectName: string;
-  area: string;
-  arrayName: string;
-  process: string;
-  contractor: string;
-  description: string;
-  originalFileName: string;
-  fileSize: number;
-  width: number;
-  height: number;
-  thumbnailDataUrl: string | null;
-  newFileName: string;
-  sourcePath: string;
-  archivedPath: string | null;
-  notes: string;
-  archiveStatus: ArchiveStatus;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface PhotoPatch {
-  capturedAt?: string;
-  projectName?: string;
-  area?: string;
-  arrayName?: string;
-  process?: string;
-  contractor?: string;
-  description?: string;
-  notes?: string;
-}
-~~~
-
-database.rs 使用 rusqlite::Connection::open，open 后执行 include_str!("../migrations/001_initial.sql")；写操作使用事务和命名参数；任何错误转换为可显示的 AppError，不使用 unwrap。
-
-- [ ] **Step 3: 暴露薄 command 层并验证**
-
-src/lib/tauri.ts：
-
-~~~ts
-import { invoke } from "@tauri-apps/api/core";
-import type { PhotoPatch, PhotoRecord } from "../domain/photo";
-
-export const ledgerApi = {
-  listPhotos: () => invoke<PhotoRecord[]>("list_photos"),
-  updatePhoto: (id: string, patch: PhotoPatch) =>
-    invoke<PhotoRecord>("update_photo", { id, patch }),
-  batchUpdate: (ids: string[], patch: PhotoPatch) =>
-    invoke<PhotoRecord[]>("batch_update", { ids, patch }),
-  deletePhoto: (id: string) => invoke<void>("delete_photo", { id }),
-};
-~~~
-
-lib.rs 在 setup 中分别计算 app.path().app_data_dir() 与 app.path().app_cache_dir()、create_dir_all、打开 ledger.db 并 manage Database 与 ThumbnailCache；invoke_handler 注册 list_photos、update_photo、batch_update、delete_photo。list_photos 在返回前检查 source_path 是否存在：不存在则把状态更新为 missing；存在且不是已归档记录则保持 pending。delete_photo 只删除数据库行和该行的 thumbnail_cache_path，禁止触碰 source_path 与 archived_path。命令函数不包含 SQL。
-
-执行：
+- [ ] **Step 4: 验证持久化**
 
 ~~~powershell
-cargo test --manifest-path src-tauri/Cargo.toml
-npm.cmd run build
+uv run pytest tests/domain tests/db -q
+uv run ruff check app/domain app/db app/platform_paths.py tests/domain tests/db
 ~~~
 
-Expected: Rust 测试全部通过，TypeScript build 通过。
+Expected: 全部通过。
 
-- [ ] **Step 4: 提交持久化基础**
+- [ ] **Step 5: 提交领域和数据库**
 
 ~~~powershell
-git add -- pv-photo-ledger/src/domain pv-photo-ledger/src/lib pv-photo-ledger/src-tauri/migrations pv-photo-ledger/src-tauri/src
+git add -- app/domain app/db app/platform_paths.py app/main.py tests/domain tests/db
 git diff --cached --name-only
 git commit -m "feat: add persistent photo ledger model"
 ~~~
 
 ---
 
-### Task 3: 批量导入照片并读取时间与缩略图
+### Task 3: 实现元数据、缩略图和批量导入
 
 **Files:**
-- Create: src/features/import/ImportPhotosButton.tsx
-- Create: src/features/import/ImportResultNotice.tsx
-- Create: src/features/import/ImportPhotosButton.test.tsx
-- Create: src-tauri/src/file_metadata.rs
-- Create: src-tauri/src/file_metadata_tests.rs
-- Create: src-tauri/src/thumbnail_cache.rs
-- Create: src-tauri/src/thumbnail_cache_tests.rs
-- Modify: src/domain/photo.ts
-- Modify: src/lib/tauri.ts
-- Modify: src-tauri/src/commands.rs
-- Modify: src-tauri/src/lib.rs
-- Modify: src/App.tsx
+- Create: app/services/__init__.py
+- Create: app/services/photo_metadata.py
+- Create: app/services/thumbnail_cache.py
+- Create: app/services/import_service.py
+- Create: tests/services/test_photo_metadata.py
+- Create: tests/services/test_thumbnail_cache.py
+- Create: tests/services/test_import_service.py
+- Create: app/ui/widgets/import_button.py
+- Create: tests/ui/test_import_button.py
+- Modify: app/ui/main_window.py
 
 **Interfaces:**
-- Consumes: 用户通过 Tauri dialog 选择的绝对路径数组。
-- Produces: ImportResult { imported: PhotoRecord[]; skipped: ImportFailure[] }、importPhotos(paths: string[])，以及 PhotoRecord.thumbnailDataUrl 供网格显示。
+- Consumes: 用户在 QFileDialog 选择的 Path 列表、Database、ThumbnailCache。
+- Produces: read_photo_metadata(path)、ThumbnailCache.create/read/delete、ImportService.import_paths(paths)、ImportResult。
 
-- [ ] **Step 1: 写元数据失败测试**
+- [ ] **Step 1: 写元数据和导入失败测试**
 
-覆盖：扩展名大小写；PNG/JPEG 允许；TXT 拒绝；读取 fileSize、width、height；无 EXIF 时 capturedAtSource 为 fileModified；同一路径第二次导入进入 skipped 且数据库只有一条；重启后能从缓存重新加载缩略图；删除台账记录会删除缩略图缓存但保留源照片和归档照片。
+覆盖：
 
-~~~rust
-#[test]
-fn rejects_unsupported_extension() {
-    let result = validate_image_path(Path::new("D:\\photos\\note.txt"));
-    assert!(matches!(result, Err(AppError::UnsupportedFormat(_))));
-}
+- .jpg、.JPEG、.png 允许，.txt 拒绝。
+- 读取 file_size、width、height。
+- 有 DateTimeOriginal 使用 EXIF；无 EXIF 使用 st_mtime。
+- 损坏图片失败且不创建记录。
+- 同一 resolve 后路径第二次导入进入 skipped。
+- 数据库写入失败时删除本次缩略图但保留源图。
+
+~~~python
+def test_rejects_unsupported_extension(tmp_path):
+    path = tmp_path / "note.txt"
+    path.write_text("not an image", encoding="utf-8")
+
+    with pytest.raises(UnsupportedImageError, match="不支持"):
+        read_photo_metadata(path)
 ~~~
 
 执行：
 
 ~~~powershell
-cargo test --manifest-path src-tauri/Cargo.toml file_metadata_tests
+uv run pytest tests/services -q
 ~~~
 
-Expected: FAIL，函数不存在。
+Expected: FAIL，服务尚不存在。
 
-- [ ] **Step 2: 实现安全元数据读取**
+- [ ] **Step 2: 实现照片读取和缩略图**
 
-file_metadata.rs 必须：
+photo_metadata.py 先检查 path.is_file 和扩展名白名单，再用 Image.open(path) 和 image.verify 验证。重新打开图片读取尺寸与 getexif；DateTimeOriginal 标签按 %Y:%m:%d %H:%M:%S 转成 timezone-naive ISO 字符串。失败时使用 datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")。
 
-- 先用 Path::extension 做不区分大小写的 jpg、jpeg、png 白名单。
-- 用 std::fs::metadata 检查 is_file。
-- JPEG 优先从 EXIF DateTimeOriginal 解析 %Y:%m:%d %H:%M:%S。
-- 解析失败或 PNG 使用 metadata.modified() 转 RFC3339，并返回 fileModified。
-- image::ImageReader::open(...).with_guessed_format().decode() 验证图片及读取 width、height；metadata.len() 读取 fileSize。
-- ThumbnailCache 将缩略图限制在 320x240，编码为 JPEG 质量 75，写入 app_cache_dir 下以记录 ID 命名的文件；返回给前端时读取缓存并编码为 data:image/jpeg;base64,...。
-- 不写回源文件。
+ThumbnailCache.create 使用 ImageOps.exif_transpose，thumbnail((320, 320))，convert("RGB")，以 JPEG quality=75 保存到 cache_root / f"{photo_id}.jpg"。只删除传入且 resolve 后位于 cache_root 内的缓存文件。
 
-ImportFailure 结构：
+- [ ] **Step 3: 实现导入事务边界**
 
-~~~rust
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportFailure {
-    pub path: String,
-    pub reason: String,
-}
+ImportService 逐项处理并继续非致命失败。顺序为：规范化路径 → 读取元数据 → 生成 ID → 创建缩略图 → 写数据库。数据库写入失败时仅清理刚创建的缩略图。source_path 唯一冲突返回“已导入，已跳过”。
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportResult {
-    pub imported: Vec<PhotoRecord>,
-    pub skipped: Vec<ImportFailure>,
-}
+- [ ] **Step 4: 实现导入按钮**
+
+ImportButton 调用 QFileDialog.getOpenFileNames，过滤器为：
+
+~~~python
+"施工照片 (*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG)"
 ~~~
 
-import_photos 对每个路径独立处理；失败不终止整批；source_path 唯一冲突转为“已导入，已跳过”。数据库写入失败时删除本次新建的缩略图缓存；不得删除源照片。
+选择为空时不调用服务。完成后发出 imported(tuple[PhotoRecord, ...]) 信号，并显示成功、跳过、失败数量。实际批量服务调用通过 Task 4 的 WorkerRunner 接入；本任务可用同步假服务验证 UI 契约。
 
-- [ ] **Step 3: 写并实现导入组件测试**
-
-失败测试模拟 open 返回两个路径，模拟 ledgerApi.importPhotos 返回一条成功一条失败，断言按钮显示“已导入 1 张，跳过 1 张”。
-
-组件使用 @tauri-apps/plugin-dialog：
-
-~~~tsx
-const paths = await open({
-  multiple: true,
-  filters: [{ name: "施工照片", extensions: ["jpg", "jpeg", "png"] }],
-});
-if (!paths) return;
-const result = await ledgerApi.importPhotos(Array.isArray(paths) ? paths : [paths]);
-onImported(result.imported);
-setResult(result);
-~~~
-
-执行：
+- [ ] **Step 5: 验证并提交**
 
 ~~~powershell
-npm.cmd run test -- --run
-cargo test --manifest-path src-tauri/Cargo.toml
-npm.cmd run build
-~~~
-
-Expected: 全部通过。
-
-- [ ] **Step 4: 提交导入闭环**
-
-~~~powershell
-git add -- pv-photo-ledger/src pv-photo-ledger/src-tauri/src
+uv run pytest tests/services tests/ui/test_import_button.py -q
+uv run ruff check app/services app/ui/widgets tests/services tests/ui
+git add -- app/services app/ui tests/services tests/ui app/ui/main_window.py
 git diff --cached --name-only
 git commit -m "feat: import photos with metadata and thumbnails"
 ~~~
 
 ---
 
-### Task 4: 照片网格、筛选与单张/批量编辑
+### Task 4: 照片网格、列表、筛选、编辑与后台任务
 
 **Files:**
-- Create: src/features/ledger/useLedger.ts
-- Create: src/features/ledger/PhotoGrid.tsx
-- Create: src/features/ledger/LedgerTable.tsx
-- Create: src/features/ledger/PhotoEditor.tsx
-- Create: src/features/ledger/BatchEditor.tsx
-- Create: src/features/ledger/LedgerFilters.tsx
-- Create: src/features/ledger/ledgerSelectors.ts
-- Create: src/features/ledger/ledgerSelectors.test.ts
-- Create: src/features/ledger/BatchEditor.test.tsx
-- Modify: src/App.tsx
-- Modify: src/styles.css
+- Create: app/ui/workers.py
+- Create: app/ui/ledger_controller.py
+- Create: app/ui/widgets/photo_grid.py
+- Create: app/ui/widgets/ledger_table.py
+- Create: app/ui/widgets/ledger_filters.py
+- Create: app/ui/widgets/photo_editor.py
+- Create: app/ui/widgets/batch_editor.py
+- Create: tests/ui/test_workers.py
+- Create: tests/ui/test_filters.py
+- Create: tests/ui/test_batch_editor.py
+- Create: tests/ui/test_delete_record.py
+- Modify: app/ui/main_window.py
 
 **Interfaces:**
-- Consumes: PhotoRecord[]、PhotoPatch、ledgerApi.updatePhoto、ledgerApi.batchUpdate。
-- Produces: selectedIds: Set<string>、LedgerFilters、filteredPhotos、grid/table 视图状态、保存或删除的成功/错误状态。
+- Consumes: Database、PhotoRecord、PhotoPatch 和导入结果。
+- Produces: filtered_photos、selected_ids、grid/table 视图、保存/删除反馈、WorkerRunner.run(callable)。
 
-- [ ] **Step 1: 写筛选和批量编辑失败测试**
+- [ ] **Step 1: 写筛选和编辑失败测试**
 
-ledgerSelectors.test.ts 使用固定的三张照片验证日期、项目、区域、方阵、工序、归档状态和关键词可组合；关键词只匹配 originalFileName、description、notes。
+三张固定记录验证日期、项目、区域、方阵、工序、状态和关键词组合。关键词只匹配 original_file_name、description、notes。
 
-BatchEditor.test.tsx 选择两张照片，填写 projectName 和 process，提交后断言：
-
-~~~ts
-expect(batchUpdate).toHaveBeenCalledWith(
-  ["photo-1", "photo-2"],
-  { projectName: "毛坝子光伏项目", process: "支架安装" },
-);
-~~~
-
-且 patch 不含 description 和 notes。再增加删除测试：用户点击删除后先出现“只删除台账记录，不删除任何照片”的确认；确认后只调用 deletePhoto(id)，取消时不调用。
-
-执行：
-
-~~~powershell
-npm.cmd run test -- --run
-~~~
-
-Expected: FAIL，组件和 selector 不存在。
+批量编辑测试断言只发送本次填写的 project_name、process，不包含 description/notes。删除测试断言二次确认文本明确“只删除台账记录，不删除任何照片”，取消不调用删除。
 
 - [ ] **Step 2: 实现纯筛选函数**
 
-ledgerSelectors.ts 导出：
+~~~python
+@dataclass(frozen=True, slots=True)
+class LedgerFilters:
+    date: str = ""
+    project_name: str = ""
+    area: str = ""
+    array_name: str = ""
+    process: str = ""
+    archive_status: str = ""
+    keyword: str = ""
 
-~~~ts
-export interface LedgerFilters {
-  date: string;
-  projectName: string;
-  area: string;
-  arrayName: string;
-  process: string;
-  archiveStatus: "" | "pending" | "archived" | "missing" | "failed";
-  keyword: string;
-}
 
-export function filterPhotos(
-  photos: PhotoRecord[],
-  filters: LedgerFilters,
-): PhotoRecord[] {
-  const keyword = filters.keyword.trim().toLocaleLowerCase("zh-CN");
-  return photos.filter((photo) =>
-    (!filters.date || photo.capturedAt.slice(0, 10) === filters.date) &&
-    (!filters.projectName || photo.projectName === filters.projectName) &&
-    (!filters.area || photo.area === filters.area) &&
-    (!filters.arrayName || photo.arrayName === filters.arrayName) &&
-    (!filters.process || photo.process === filters.process) &&
-    (!filters.archiveStatus || photo.archiveStatus === filters.archiveStatus) &&
-    (!keyword || [photo.originalFileName, photo.description, photo.notes]
-      .some((value) => value.toLocaleLowerCase("zh-CN").includes(keyword)))
-  );
-}
+def filter_photos(
+    photos: tuple[PhotoRecord, ...],
+    filters: LedgerFilters,
+) -> tuple[PhotoRecord, ...]:
+    keyword = filters.keyword.strip().casefold()
+    return tuple(
+        photo
+        for photo in photos
+        if (not filters.date or photo.captured_at[:10] == filters.date)
+        and (not filters.project_name or photo.project_name == filters.project_name)
+        and (not filters.area or photo.area == filters.area)
+        and (not filters.array_name or photo.array_name == filters.array_name)
+        and (not filters.process or photo.process == filters.process)
+        and (not filters.archive_status or photo.archive_status == filters.archive_status)
+        and (
+            not keyword
+            or any(
+                keyword in value.casefold()
+                for value in (
+                    photo.original_file_name,
+                    photo.description,
+                    photo.notes,
+                )
+            )
+        )
+    )
 ~~~
 
-- [ ] **Step 3: 实现编辑界面和保存反馈**
+- [ ] **Step 3: 实现线程池适配**
 
-useLedger 负责加载、更新、批量更新、删除和 error；PhotoGrid/LedgerTable 只渲染数据并发出选择事件；两种视图通过显式按钮切换且共享筛选与选择状态；PhotoEditor 保存单张全部可编辑字段；BatchEditor 只提交用户本次显式填写的公共字段。PhotoGrid 使用 thumbnailDataUrl，缓存读取失败时显示文件类型占位图，不尝试直接读取任意 file:// 路径。
+WorkerRunner 使用 QThreadPool.globalInstance；QRunnable 捕获结果和异常并通过 QObject Signal 返回主线程。UI 开始任务时禁用相关按钮并显示进度，finished/error 后恢复。任何异常必须转为用户可见中文消息，不在 UI 线程抛出。
 
-批量编辑打开时显示“将修改 N 张照片”；N 为 0 时禁用提交。数据库失败时保留表单值并显示错误，不显示成功。删除台账记录必须二次确认，完成后从界面移除记录；Rust 层保证源照片和已归档照片都不删除。
+- [ ] **Step 4: 实现网格、列表和编辑**
 
-执行：
+PhotoGrid 使用 QListView/QStandardItemModel，缩略图读取失败显示占位图。LedgerTable 使用 QTableView 与只读 model，双击选择记录但不直接修改数据库。主窗口按钮切换两种视图，共享筛选与选择。
 
-~~~powershell
-npm.cmd run test -- --run
-npm.cmd run build
-~~~
+PhotoEditor 保存单张可编辑字段。BatchEditor 只构造用户勾选字段的 PhotoPatch，并显示“将修改 N 张照片”。N=0 时禁用。
 
-Expected: 全部通过；App.tsx 只组合顶部工具栏、左侧 LedgerFilters、主视图和右侧编辑面板。
+删除记录流程：确认 → database.delete_photo → ThumbnailCache.delete；缓存失败只提示，不回滚数据库；不得读取或删除 source_path/archived_path。
 
-- [ ] **Step 4: 提交台账编辑器**
+- [ ] **Step 5: 验证并提交**
 
 ~~~powershell
-git add -- pv-photo-ledger/src
+uv run pytest tests/ui -q
+uv run pytest -q
+uv run ruff check .
+git add -- app/ui tests/ui
 git diff --cached --name-only
 git commit -m "feat: add ledger editing and filters"
 ~~~
 
 ---
 
-### Task 5: 安全复制归档与规范重命名
+### Task 5: 实现 Windows 合法命名与只复制归档
 
 **Files:**
-- Create: src/features/archive/ArchiveDialog.tsx
-- Create: src/features/archive/ArchiveResult.tsx
-- Create: src/features/archive/ArchiveDialog.test.tsx
-- Create: src-tauri/src/file_naming.rs
-- Create: src-tauri/src/file_naming_tests.rs
-- Create: src-tauri/src/archive_service.rs
-- Create: src-tauri/src/archive_service_tests.rs
-- Modify: src/domain/photo.ts
-- Modify: src/lib/tauri.ts
-- Modify: src-tauri/src/commands.rs
-- Modify: src-tauri/src/lib.rs
-- Modify: src/App.tsx
+- Create: app/services/file_naming.py
+- Create: app/services/archive_service.py
+- Create: tests/services/test_file_naming.py
+- Create: tests/services/test_archive_service.py
+- Create: app/ui/widgets/archive_dialog.py
+- Create: tests/ui/test_archive_dialog.py
+- Modify: app/ui/main_window.py
 
 **Interfaces:**
-- Consumes: photoIds: string[]、archiveRoot: string。
-- Produces: ArchiveBatchResult { succeeded: ArchiveItemResult[]; failed: ArchiveItemResult[] } 和更新后的 PhotoRecord。
+- Consumes: PhotoRecord、archive_root、Database。
+- Produces: sanitize_segment、build_relative_path、next_available_path、ArchiveService.archive、ArchiveBatchResult。
 
-- [ ] **Step 1: 写文件名和归档失败测试**
+- [ ] **Step 1: 写安全测试**
 
-文件名测试覆盖 Windows 非法字符、保留名 CON、尾部空格/句点、空字段、中文、超过 180 字符和重名。
+覆盖非法字符 <>:"/\|?*、控制字符、CON/PRN/AUX/NUL/COM1/LPT1、末尾空格/句点、空字段、中文、超长字段和重名。
 
-归档集成测试在 tempfile 中创建 source 和 target，断言：
+归档集成测试使用 tmp_path，断言源字节不变、目标相同、第二次生成 _02、源缺失只失败该项、目标无权限或 ENOSPC 停止批次并标记剩余未执行。
 
-- 源文件仍存在且字节未改变。
-- 目标文件存在且字节相同。
-- 第二次归档生成 _02，不覆盖第一次文件。
-- 源文件缺失只失败该项。
-- 目标根目录是文件时返回明确错误。
+- [ ] **Step 2: 实现命名规则**
 
-执行：
+~~~python
+def sanitize_segment(value: str, fallback: str, max_length: int = 60) -> str:
+    cleaned = INVALID_WINDOWS_CHARS.sub("-", value.strip())
+    cleaned = CONTROL_CHARS.sub("-", cleaned)
+    cleaned = MULTIPLE_DASHES.sub("-", cleaned).rstrip(" .")
+    cleaned = cleaned or fallback
+    if cleaned.upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}-文件"
+    return cleaned[:max_length].rstrip(" .") or fallback
+~~~
+
+目录为 项目\YYYY-MM-DD\区域-方阵-工序，文件为 YYYY-MM-DD_区域_方阵_工序_0001.ext。next_available_path 从原候选开始，存在时依次尝试 _02、_03。
+
+- [ ] **Step 3: 实现归档服务**
+
+归档前 archive_root.resolve().is_dir。每张调用 shutil.copy2(source, destination)，之后比较 destination.stat().st_size 与 source.stat().st_size，再更新数据库。
+
+代码中不得出现 shutil.move、Path.rename、Path.unlink、os.remove。FileNotFoundError 属于单项失败；PermissionError 和 OSError errno.ENOSPC 属于批次致命失败，停止后续项。
+
+- [ ] **Step 4: 实现确认 UI 并验证**
+
+对话框显示归档数量、根目录、目录示例和“只复制，不删除原图”。无选中照片时不打开。服务通过 WorkerRunner 执行。
 
 ~~~powershell
-cargo test --manifest-path src-tauri/Cargo.toml file_naming_tests archive_service_tests
+uv run pytest tests/services/test_file_naming.py tests/services/test_archive_service.py tests/ui/test_archive_dialog.py -q
+uv run ruff check .
 ~~~
 
-Expected: FAIL，模块不存在。
-
-- [ ] **Step 2: 实现纯文件名规则**
-
-公开接口固定为：
-
-~~~rust
-pub fn sanitize_segment(value: &str, fallback: &str) -> String;
-pub fn build_archive_relative_path(photo: &PhotoRecord) -> PathBuf;
-pub fn next_available_path(candidate: &Path) -> Result<PathBuf, AppError>;
-~~~
-
-目录结构：
-
-~~~text
-项目名称\YYYY-MM-DD\施工区域-方阵-施工工序\
-~~~
-
-文件名：
-
-~~~text
-YYYY-MM-DD_施工区域_方阵_施工工序_0001.jpg
-~~~
-
-缺失字段分别回退为 未填写项目、未填写区域、未填写方阵、未填写工序。sanitize_segment 将 <>:"/\|?* 和控制字符替换为 -，合并连续短横线，移除末尾空格和句点；Windows 保留名追加 -文件。
-
-- [ ] **Step 3: 实现只复制的归档服务**
-
-archive_service 唯一允许的文件变更是：
-
-~~~rust
-std::fs::create_dir_all(parent)?;
-let bytes_copied = std::fs::copy(&photo.source_path, &destination)?;
-~~~
-
-复制前验证源文件存在、目标根目录是目录；复制后验证 bytes_copied 等于源文件长度，再更新数据库 archived_path、new_file_name、archive_status = archived。不得调用 rename、remove_file、remove_dir 或 OpenOptions truncate。
-
-源照片自身缺失或损坏时写 archive_status = missing 或 failed，把路径和原因加入 failed，并继续后续照片。目标目录无权限、磁盘空间不足或目标根目录失效属于批次级致命错误：记录当前项后停止后续复制，保留已成功结果，并把剩余项标记为“批次已停止，未执行”。
-
-- [ ] **Step 4: 实现归档确认 UI**
-
-用户先通过 dialog 选择 archiveRoot，再看到目标目录结构示例和“只复制，不删除原图”提示。默认归档当前选中照片；无选择时明确提示，不自动归档全部。
-
-执行：
+- [ ] **Step 5: 提交归档**
 
 ~~~powershell
-cargo test --manifest-path src-tauri/Cargo.toml
-npm.cmd run test -- --run
-npm.cmd run build
-~~~
-
-Expected: 全部通过。
-
-- [ ] **Step 5: 提交归档功能**
-
-~~~powershell
-git add -- pv-photo-ledger/src pv-photo-ledger/src-tauri/src
+git add -- app/services/file_naming.py app/services/archive_service.py app/ui/widgets/archive_dialog.py tests
 git diff --cached --name-only
 git commit -m "feat: safely archive copied photos"
 ~~~
 
 ---
 
-### Task 6: 导出 WPS/Excel 可读的施工照片台账
+### Task 6: 导出 WPS/Excel 施工照片台账
 
 **Files:**
-- Create: src/features/export/buildWorkbook.ts
-- Create: src/features/export/buildWorkbook.test.ts
-- Create: src/features/export/ExportLedgerButton.tsx
-- Create: src/features/export/ExportLedgerButton.test.tsx
-- Modify: src/lib/tauri.ts
-- Modify: src-tauri/src/commands.rs
-- Modify: src-tauri/src/lib.rs
-- Modify: src/App.tsx
+- Create: app/services/excel_export.py
+- Create: tests/services/test_excel_export.py
+- Create: app/ui/widgets/export_button.py
+- Create: tests/ui/test_export_button.py
+- Modify: app/ui/main_window.py
 
 **Interfaces:**
-- Consumes: 当前筛选后的 PhotoRecord[] 和用户选择的 .xlsx 保存路径。
-- Produces: ArrayBuffer 工作簿；save_export_file(path: string, bytes: number[])。
+- Consumes: 当前筛选的 PhotoRecord 序列、用户选择的 .xlsx 路径。
+- Produces: build_workbook(photos) -> Workbook、save_workbook_exclusive(workbook, path)。
 
-- [ ] **Step 1: 写字段映射和排序失败测试**
+- [ ] **Step 1: 写 Excel 失败测试**
 
-buildWorkbook.test.ts 读取生成的 workbook，断言工作表名为 施工照片台账、列顺序完全是：
+使用 openpyxl.load_workbook 重新打开输出，断言：
 
-~~~ts
-const headers = [
-  "序号", "拍摄日期", "项目名称", "施工区域", "方阵", "施工工序",
-  "施工单位", "照片说明", "原文件名", "新文件名", "照片路径", "备注",
-];
+- 工作表名为 施工照片台账。
+- 12 列顺序与设计规格完全一致。
+- 按 captured_at、sequence 排序。
+- archived_path 优先，否则 source_path。
+- freeze_panes == "A2"。
+- auto_filter.ref == "A1:L1"。
+- 日期显示 YYYY-MM-DD。
+- 已存在目标抛出 FileExistsError 且内容不变。
+
+- [ ] **Step 2: 实现工作簿**
+
+~~~python
+HEADERS = (
+    "序号",
+    "拍摄日期",
+    "项目名称",
+    "施工区域",
+    "方阵",
+    "施工工序",
+    "施工单位",
+    "照片说明",
+    "原文件名",
+    "新文件名",
+    "照片路径",
+    "备注",
+)
+
+
+def build_workbook(photos: Sequence[PhotoRecord]) -> Workbook:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "施工照片台账"
+    sheet.append(HEADERS)
+    for photo in sorted(photos, key=lambda item: (item.captured_at, item.sequence)):
+        sheet.append(photo_to_row(photo))
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = "A1:L1"
+    apply_column_widths(sheet)
+    return workbook
 ~~~
 
-两条乱序记录导出后按 capturedAt 升序、sequence 升序；archivedPath 有值时优先使用，否则使用 sourcePath；日期为 YYYY-MM-DD。
+- [ ] **Step 3: 实现排他保存与 UI**
 
-执行：
+openpyxl 不能直接以 x 模式保存，因此先在同目录创建 NamedTemporaryFile(delete=False)，workbook.save(temp)，再用 os.link(temp, destination) 创建排他目标；若平台不支持 hard link，使用 os.open(destination, O_CREAT|O_EXCL|O_WRONLY) 和 copyfileobj。fallback 复制失败时只删除本次通过 O_EXCL 新建的不完整目标；finally 只删除本次临时文件。任何已存在目标都不删除。
+
+导出按钮无记录时禁用；默认名为 施工照片台账_YYYY-MM-DD.xlsx；保存成功显示完整路径。
+
+- [ ] **Step 4: 验证并提交**
 
 ~~~powershell
-npm.cmd run test -- --run
-~~~
-
-Expected: FAIL，buildWorkbook 不存在。
-
-- [ ] **Step 2: 实现工作簿生成**
-
-buildWorkbook 使用 XLSX.utils.json_to_sheet，设置：
-
-~~~ts
-worksheet["!autofilter"] = { ref: "A1:L1" };
-worksheet["!freeze"] = { xSplit: 0, ySplit: 1 };
-worksheet["!cols"] = [
-  { wch: 8 }, { wch: 12 }, { wch: 24 }, { wch: 18 },
-  { wch: 14 }, { wch: 18 }, { wch: 20 }, { wch: 36 },
-  { wch: 28 }, { wch: 34 }, { wch: 60 }, { wch: 30 },
-];
-~~~
-
-导出函数返回 XLSX.write(workbook, { bookType: "xlsx", type: "array" })。首版不嵌入图片。
-
-- [ ] **Step 3: 实现安全保存和 UI**
-
-Rust save_export_file：
-
-- 扩展名必须为 .xlsx。
-- parent 必须存在且为目录。
-- 路径已存在时返回 FileAlreadyExists，不覆盖。
-- 使用 OpenOptions::new().write(true).create_new(true)。
-- write_all 后 sync_all。
-- 失败时删除仅由本次 create_new 创建的不完整目标文件；绝不删除用户已有文件。
-
-ExportLedgerButton 选择保存路径时默认文件名为 施工照片台账_YYYY-MM-DD.xlsx；无记录时禁用；保存成功显示具体路径。
-
-执行：
-
-~~~powershell
-npm.cmd run test -- --run
-cargo test --manifest-path src-tauri/Cargo.toml
-npm.cmd run build
-~~~
-
-Expected: 全部通过，并用 WPS 手工打开一份测试导出文件确认中文、筛选和日期正常。
-
-- [ ] **Step 4: 提交 Excel 导出**
-
-~~~powershell
-git add -- pv-photo-ledger/src pv-photo-ledger/src-tauri/src
+uv run pytest tests/services/test_excel_export.py tests/ui/test_export_button.py -q
+uv run pytest -q
+uv run ruff check .
+git add -- app/services/excel_export.py app/ui/widgets/export_button.py tests app/ui/main_window.py
 git diff --cached --name-only
 git commit -m "feat: export construction photo ledger to Excel"
 ~~~
 
 ---
 
-### Task 7: 完成 Windows 打包、性能与验收
+### Task 7: PyInstaller onedir 打包与 Windows 验收
 
 **Files:**
+- Create: packaging/pv-photo-ledger.spec
 - Create: docs/USER_GUIDE.md
 - Create: docs/ACCEPTANCE.md
 - Create: tests/fixtures/README.md
-- Modify: src-tauri/tauri.conf.json
-- Modify: README.md
-- Modify: package.json
+- Modify: pyproject.toml
 
 **Interfaces:**
-- Consumes: Tasks 1-6 的完整应用。
-- Produces: Windows NSIS 安装包、用户指南、验收记录。
+- Consumes: Tasks 1-6 完整应用。
+- Produces: dist/光伏施工照片台账/ 可运行目录和验收记录。
 
-- [ ] **Step 1: 配置 Windows 构建**
+- [ ] **Step 1: 创建 onedir spec**
 
-tauri.conf.json 固定：
-
-~~~json
-{
-  "$schema": "https://schema.tauri.app/config/2",
-  "productName": "光伏施工照片台账",
-  "version": "0.1.0",
-  "identifier": "com.pvphotoledger.app",
-  "build": {
-    "beforeDevCommand": "npm.cmd run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm.cmd run build",
-    "frontendDist": "../dist"
-  },
-  "app": {
-    "windows": [
-      {
-        "title": "光伏施工照片台账",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 1024,
-        "minHeight": 680
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; img-src 'self' data: asset: https://asset.localhost; style-src 'self' 'unsafe-inline'"
-    }
-  },
-  "bundle": {
-    "active": true,
-    "targets": ["nsis"],
-    "windows": {
-      "webviewInstallMode": {
-        "type": "downloadBootstrapper",
-        "silent": true
-      }
-    }
-  }
-}
-~~~
+packaging/pv-photo-ledger.spec 使用 Analysis(["app/main.py"])、collect_data_files("PySide6")、COLLECT；EXE 名为 光伏施工照片台账，console=False。不得使用 onefile。spec 中项目根目录通过 Path(SPECPATH).parent.parent 计算，不写用户绝对路径。
 
 - [ ] **Step 2: 运行全量自动验证**
 
 ~~~powershell
-npm.cmd run test -- --run
-npm.cmd run build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
-npm.cmd run tauri build
+uv run pytest -q
+uv run ruff check .
+uv run python -m compileall -q app
+uv run pyinstaller --noconfirm --clean packaging/pv-photo-ledger.spec
 ~~~
 
-Expected: 所有命令退出码 0；生成 src-tauri\target\release\bundle\nsis\ 下的安装程序。
+Expected: 所有命令退出码 0；dist\光伏施工照片台账\光伏施工照片台账.exe 存在。
 
-- [ ] **Step 3: 执行手工验收并记录**
+- [ ] **Step 3: 手工验收并记录**
 
-docs/ACCEPTANCE.md 逐项记录日期、电脑环境、结果和证据路径：
+docs/ACCEPTANCE.md 记录日期、Windows版本、测试数据数量、结果和证据路径：
 
-- 导入至少 100 张真实或脱敏施工照片。
-- 检查 EXIF 与文件时间回退。
-- 批量编辑公共字段，逐张编辑说明。
-- 重启应用确认 SQLite 数据恢复。
-- 组合筛选和关键词搜索。
-- 把一张源照片移走，确认显示 missing 且不丢台账。
-- 向含同名文件的目录归档两次，确认源文件未变且目标无覆盖。
-- 在 WPS 和 Microsoft Excel 打开导出文件。
-- 在没有 Node/Rust 的 Windows 测试机安装、启动、卸载。
+- 导入至少 100 张实际或脱敏照片。
+- 验证 EXIF 与文件时间回退。
+- 批量编辑、单张说明、重启恢复和组合筛选。
+- 移走源文件后显示 missing。
+- 两次归档无覆盖，源图哈希不变。
+- WPS 与 Excel 打开输出。
+- 没有安装 Python 的测试机运行 onedir 包。
 
-任何失败必须写实际错误和复现步骤，不得把未执行项标为通过。
+未执行项必须标为“未执行”，失败项记录真实错误与复现步骤。
 
 - [ ] **Step 4: 编写用户指南**
 
-docs/USER_GUIDE.md 包含安装、首次启动、导入、批量编辑、筛选、归档、导出、数据位置、备份和常见错误。明确说明卸载应用不会自动删除用户自行选择的归档照片；不得宣称数据库会自动云备份。
+说明安装/解压、启动、导入、编辑、筛选、归档、导出、数据位置、备份和常见错误。明确应用不会删除原图、不会云备份，卸载应用不会删除用户归档照片。
 
-- [ ] **Step 5: 最终提交**
+- [ ] **Step 5: 提交打包与文档**
 
 ~~~powershell
-git add -- pv-photo-ledger/docs/USER_GUIDE.md pv-photo-ledger/docs/ACCEPTANCE.md pv-photo-ledger/tests/fixtures/README.md pv-photo-ledger/src-tauri/tauri.conf.json pv-photo-ledger/README.md pv-photo-ledger/package.json
+git add -- packaging/pv-photo-ledger.spec docs/USER_GUIDE.md docs/ACCEPTANCE.md tests/fixtures/README.md pyproject.toml
 git diff --cached --name-only
-git commit -m "docs: add Windows release and acceptance guide"
+git commit -m "build: add Windows onedir packaging"
 ~~~
-
-Expected: 暂存文件全部位于 pv-photo-ledger，.claude/settings.local.json 未提交。
 
 ---
 
@@ -1073,12 +724,11 @@ Expected: 暂存文件全部位于 pv-photo-ledger，.claude/settings.local.json
 在声称 V1 完成前，从 D:\Aicoding\pv-photo-ledger 重新运行：
 
 ~~~powershell
-npm.cmd run test -- --run
-npm.cmd run build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
-npm.cmd run tauri build
+uv run pytest -q
+uv run ruff check .
+uv run python -m compileall -q app
+uv run pyinstaller --noconfirm --clean packaging/pv-photo-ledger.spec
 git status --short
 ~~~
 
-必须报告每条命令的真实结果、安装包完整路径，以及 git status 中属于用户的既有改动。不得因为安装包生成而忽略自动测试失败；不得清理 D:\Aicoding 中其他项目的未跟踪文件。
+必须报告每条命令的真实结果、打包目录完整路径和未解决项。不得清理项目外文件，不得因打包成功而忽略测试失败，不得提交 .venv、数据库、缓存、dist 或 .claude/settings.local.json。

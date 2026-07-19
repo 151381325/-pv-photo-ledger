@@ -1,13 +1,19 @@
-# Dependencies
-node_modules/
+# Python virtual environment
+.venv/
 
-# Frontend build and test output
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Build and packaging output
+build/
 dist/
-coverage/
-
-# Rust and Tauri build output
-src-tauri/target/
-target/
 
 # Claude Code local permissions
 .claude/settings.local.json
@@ -25,7 +31,7 @@ thumbnail-cache/
 *.pem
 *.key
 credentials.json
-.npmrc
+pip.ini
 
 # Logs and temporary files
 *.log
@@ -39,6 +45,8 @@ credentials.json
 Thumbs.db
 Desktop.ini
 
-# Keep reproducible application dependency locks tracked:
-# package-lock.json
-# src-tauri/Cargo.lock
+# Keep reproducible project files tracked:
+# .python-version
+# pyproject.toml
+# uv.lock
+# packaging/*.spec
