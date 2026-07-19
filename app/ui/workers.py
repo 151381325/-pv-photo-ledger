@@ -54,20 +54,25 @@ class WorkerRunner(QObject):
 
         def _on_fin(result: object) -> None:
             try:
-                if on_finished is not None:
-                    on_finished(result)
-            except Exception as exc:
-                if on_error is not None:
-                    on_error(f"界面更新失败: {exc}")
+                try:
+                    if on_finished is not None:
+                        on_finished(result)
+                except Exception as exc:
+                    try:
+                        if on_error is not None:
+                            on_error(f"界面更新失败: {exc}")
+                    except Exception:
+                        pass  # on_error itself must not escape
             finally:
                 _cleanup()
 
         def _on_err(msg: str) -> None:
             try:
-                if on_error is not None:
-                    on_error(msg)
-            except Exception:
-                pass
+                try:
+                    if on_error is not None:
+                        on_error(msg)
+                except Exception:
+                    pass  # on_error itself must not escape
             finally:
                 _cleanup()
 

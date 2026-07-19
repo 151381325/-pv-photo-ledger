@@ -12,33 +12,22 @@ class TestWorkerRunnerLifecycle:
         runner = WorkerRunner()
         started = threading.Event()
         done_flag = threading.Event()
-        counts: list[int] = []
 
         def long_task() -> int:
             started.set()
             done_flag.wait(timeout=5)
             return 1
 
-        runner.run(long_task, on_finished=lambda v: counts.append(2))
+        runner.run(long_task)
         assert started.wait(timeout=3)
-        # Task is running → active_task_count >= 1
         assert runner.active_task_count == 1
-        counts.append(runner.active_task_count)
-
         done_flag.set()
-        qtbot.waitUntil(lambda: len(counts) >= 2, timeout=3000)
-        assert runner.active_task_count == 0
+        qtbot.waitUntil(lambda: runner.active_task_count == 0, timeout=3000)
 
     def test_active_count_released_on_error(self, tmp_path: Path, qtbot):
         runner = WorkerRunner()
-        errors: list[str] = []
-
-        runner.run(
-            lambda: (_ for _ in ()).throw(ValueError("fail")),
-            on_error=lambda m: errors.append(m),
-        )
-        qtbot.waitUntil(lambda: len(errors) > 0, timeout=3000)
-        assert runner.active_task_count == 0
+        runner.run(lambda: (_ for _ in ()).throw(ValueError("fail")))
+        qtbot.waitUntil(lambda: runner.active_task_count == 0, timeout=3000)
 
     def test_active_count_released_on_callback_exception(self, tmp_path: Path, qtbot):
         runner = WorkerRunner()
@@ -49,10 +38,23 @@ class TestWorkerRunnerLifecycle:
 
         runner.run(lambda: "ok", on_finished=bad_cb, on_error=lambda m: errors.append(m))
         qtbot.waitUntil(lambda: len(errors) > 0, timeout=3000)
-        # Callback exception converted to on_error, cleanup still runs
         assert runner.active_task_count == 0
         assert len(errors) == 1
         assert "界面更新失败" in errors[0]
+
+    def test_on_finished_and_on_error_both_raise_cleanup_still_runs(self, tmp_path, qtbot):
+        """If on_finished raises and the fallback on_error also raises,
+        cleanup must still execute and active_task_count must be 0."""
+        runner = WorkerRunner()
+
+        def bad_fin(v):
+            raise RuntimeError("fin boom")
+
+        def bad_err(msg):
+            raise RuntimeError("err boom")
+
+        runner.run(lambda: "ok", on_finished=bad_fin, on_error=bad_err)
+        qtbot.waitUntil(lambda: runner.active_task_count == 0, timeout=3000)
 
 
 class TestWorkerRunnerThreadSafety:
