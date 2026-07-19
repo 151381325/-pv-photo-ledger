@@ -66,6 +66,12 @@ class LedgerTable(QWidget):
                 ids.append(self._photos[row].id)
         return tuple(ids)
 
+    def set_selected_ids(self, ids: set[str]) -> None:
+        self._table.clearSelection()
+        for row in range(self._table.rowCount()):
+            if row < len(self._photos) and self._photos[row].id in ids:
+                self._table.selectRow(row)
+
     def _emit_selection(self) -> None:
         self.selection_changed.emit(self.selected_ids())
 

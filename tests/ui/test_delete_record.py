@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from PIL import Image
+from PySide6.QtCore import QThread
 from PySide6.QtWidgets import QMessageBox
 
 from app.db.database import Database
@@ -31,13 +32,65 @@ def _make_photo(id: str, source: Path, thumb: Path) -> PhotoRecord:
 
 
 # ---------------------------------------------------------------------------
-# Pure controller / background-task tests (no QMessageBox)
+# confirm_delete  —  only shows dialog, returns IDs or None
 # ---------------------------------------------------------------------------
 
 
-class TestDeleteBackground:
-    def test_db_row_and_cache_deleted(self, tmp_path: Path):
-        """Background delete removes DB row and cache file; source+archive untouched."""
+class TestConfirmDelete:
+    def test_confirm_returns_ids_on_yes(self, qtbot, monkeypatch, tmp_path: Path):
+        monkeypatch.setattr(
+            "app.ui.ledger_controller.QMessageBox.question",
+            lambda *a, **kw: QMessageBox.Yes,
+        )
+        from app.ui.ledger_controller import LedgerController
+        controller = LedgerController(
+            connection_factory=lambda: Database.open(tmp_path / "db.db"),
+            thumbnail_cache=ThumbnailCache(tmp_path / "th"),
+        )
+        ids = controller.confirm_delete(("a", "b"))
+        assert ids == ("a", "b")
+
+    def test_confirm_returns_none_on_no(self, qtbot, monkeypatch, tmp_path: Path):
+        monkeypatch.setattr(
+            "app.ui.ledger_controller.QMessageBox.question",
+            lambda *a, **kw: QMessageBox.No,
+        )
+        from app.ui.ledger_controller import LedgerController
+        controller = LedgerController(
+            connection_factory=lambda: Database.open(tmp_path / "db.db"),
+            thumbnail_cache=ThumbnailCache(tmp_path / "th"),
+        )
+        ids = controller.confirm_delete(("a",))
+        assert ids is None
+
+    def test_cancel_does_not_call_connection_factory(self, qtbot, monkeypatch, tmp_path: Path):
+        factory_calls: list[int] = []
+
+        def factory():
+            factory_calls.append(1)
+            return Database.open(tmp_path / "db.db")
+
+        monkeypatch.setattr(
+            "app.ui.ledger_controller.QMessageBox.question",
+            lambda *a, **kw: QMessageBox.No,
+        )
+        from app.ui.ledger_controller import LedgerController
+        controller = LedgerController(
+            connection_factory=factory,
+            thumbnail_cache=ThumbnailCache(tmp_path / "th"),
+        )
+        result = controller.confirm_delete(("x",))
+        assert result is None
+        assert factory_calls == []
+
+
+# ---------------------------------------------------------------------------
+# delete_confirmed  —  pure DB + cache, no Qt widgets
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteConfirmed:
+    def test_deletes_db_row_and_cache(self, tmp_path: Path):
         db_path = tmp_path / "ledger.db"
         db = Database.open(db_path)
         cache_root = tmp_path / "thumbs"
@@ -65,118 +118,23 @@ class TestDeleteBackground:
             archived_path=archive,
         )
         db.insert_photo(record)
-        assert len(db.list_photos()) == 1
-        assert thumb.exists()
+        db.close()
 
-        # Background delete (without QMessageBox)
-        thumb_path = db.delete_photo("p1")
-        cache.delete("p1")
-        assert not thumb_path.exists()
+        from app.ui.ledger_controller import LedgerController
+        controller = LedgerController(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=cache,
+        )
+        results = controller.delete_confirmed(("p1",))
+        assert len(results) == 1
+        assert results[0] == ("p1", None)
 
-        # DB row gone
-        assert len(db.list_photos()) == 0
-        # Source and archive untouched
+        assert len(Database.open(db_path).list_photos()) == 0
         assert src.read_bytes() == original_src
         assert archive.read_bytes() == original_archive
-        db.close()
+        assert not thumb.exists()
 
-    def test_cache_delete_failure_still_deletes_db_row(self, tmp_path: Path):
-        """When cache delete raises, DB row is still removed (no rollback)."""
-        db_path = tmp_path / "ledger.db"
-        db = Database.open(db_path)
-        cache_root = tmp_path / "thumbs"
-        cache = ThumbnailCache(cache_root)
-
-        src = tmp_path / "photo.jpg"
-        _make_jpeg(src)
-        original_src = src.read_bytes()
-
-        thumb = cache.create("p1", src)
-        record = _make_photo("p1", src, thumb)
-        db.insert_photo(record)
-        assert len(db.list_photos()) == 1
-
-        # Delete DB row manually
-        db.delete_photo("p1")
-        assert len(db.list_photos()) == 0
-
-        # Cache file still exists (we haven't deleted it)
-        # Now simulate: cache delete failure is OK
-        import contextlib
-        with contextlib.suppress(Exception):
-            cache.delete("p1")
-
-        # DB row still gone, source intact
-        assert len(db.list_photos()) == 0
-        assert src.read_bytes() == original_src
-        db.close()
-
-
-# ---------------------------------------------------------------------------
-# QMessageBox-dependent tests
-# ---------------------------------------------------------------------------
-
-
-class TestDeleteConfirmation:
-    def test_warning_text_mentions_no_photos_deleted(self, qtbot, monkeypatch, tmp_path: Path):
-        captured_text: list[str] = []
-
-        def fake_question(parent, title, text, buttons, default):
-            captured_text.append(text)
-            return QMessageBox.No
-
-        monkeypatch.setattr(
-            "app.ui.ledger_controller.QMessageBox.question",
-            fake_question,
-        )
-
-        Database.open(tmp_path / "ledger.db").close()  # ensure db file exists
-        cache = ThumbnailCache(tmp_path / "thumbs")
-        from app.ui.ledger_controller import LedgerController
-        controller = LedgerController(
-            connection_factory=lambda: Database.open(tmp_path / "ledger2.db"),
-            thumbnail_cache=cache,
-        )
-        controller.confirm_and_delete(("p1", "p2"))
-
-        assert len(captured_text) == 1
-        text = captured_text[0]
-        assert "台账" in text
-        assert "2" in text
-        assert "不删除" in text or "不会删除" in text
-
-    def test_cancel_does_not_delete(self, qtbot, monkeypatch, tmp_path: Path):
-        db_path = tmp_path / "ledger.db"
-        db = Database.open(db_path)
-        cache_root = tmp_path / "thumbs"
-        cache = ThumbnailCache(cache_root)
-
-        src = tmp_path / "photo.jpg"
-        _make_jpeg(src)
-        thumb = cache.create("p1", src)
-        record = _make_photo("p1", src, thumb)
-        db.insert_photo(record)
-        db.close()
-
-        monkeypatch.setattr(
-            "app.ui.ledger_controller.QMessageBox.question",
-            lambda *a, **kw: QMessageBox.No,
-        )
-
-        from app.ui.ledger_controller import LedgerController
-        controller = LedgerController(
-            connection_factory=lambda: Database.open(db_path),
-            thumbnail_cache=cache,
-        )
-        controller.confirm_and_delete(("p1",))
-
-        # Record must still exist
-        db2 = Database.open(db_path)
-        photos = db2.list_photos()
-        assert len(photos) == 1
-        db2.close()
-
-    def test_confirm_deletes_in_background(self, qtbot, monkeypatch, tmp_path: Path):
+    def test_cache_delete_permission_error_recorded(self, tmp_path: Path, monkeypatch):
         db_path = tmp_path / "ledger.db"
         db = Database.open(db_path)
         cache_root = tmp_path / "thumbs"
@@ -190,28 +148,59 @@ class TestDeleteConfirmation:
         db.insert_photo(record)
         db.close()
 
-        monkeypatch.setattr(
-            "app.ui.ledger_controller.QMessageBox.question",
-            lambda *a, **kw: QMessageBox.Yes,
-        )
+        # Make delete raise PermissionError
+        def failing_delete(photo_id):
+            raise PermissionError("simulated cache delete failure")
+
+        cache.delete = failing_delete  # type: ignore[method-assign]
 
         from app.ui.ledger_controller import LedgerController
         controller = LedgerController(
             connection_factory=lambda: Database.open(db_path),
             thumbnail_cache=cache,
         )
-        result = controller.confirm_and_delete(("p1",))
-
-        # Result must indicate success
-        assert result is not None
-        assert len(result) == 1
-        assert result[0][0] == "p1"
-        assert result[0][1] is None  # no error
+        results = controller.delete_confirmed(("p1",))
+        assert len(results) == 1
+        pid, err = results[0]
+        assert pid == "p1"
+        assert err is not None
+        assert "缩略图" in err
+        assert "simulated cache delete failure" in err
 
         # DB row removed
-        db2 = Database.open(db_path)
-        assert len(db2.list_photos()) == 0
-        db2.close()
-
+        assert len(Database.open(db_path).list_photos()) == 0
         # Source untouched
         assert src.read_bytes() == original_src
+
+    def test_runs_in_worker_thread_not_main(self, tmp_path: Path, qtbot):
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src = tmp_path / "p.jpg"
+        _make_jpeg(src)
+        thumb = cache.create("p1", src)
+        db.insert_photo(_make_photo("p1", src, thumb))
+        db.close()
+
+        main_thread = QThread.currentThread()
+        task_threads: list[QThread] = []
+        result_holder: list[object] = []
+
+        from app.ui.ledger_controller import LedgerController
+        from app.ui.workers import WorkerRunner
+
+        controller = LedgerController(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=cache,
+        )
+        runner = WorkerRunner()
+
+        def task():
+            task_threads.append(QThread.currentThread())
+            return controller.delete_confirmed(("p1",))
+
+        runner.run(task, on_finished=lambda r: result_holder.append(r))
+        qtbot.waitUntil(lambda: len(result_holder) > 0, timeout=3000)
+
+        assert len(task_threads) == 1
+        assert task_threads[0] is not main_thread

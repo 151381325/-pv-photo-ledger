@@ -67,6 +67,12 @@ class PhotoEditor(QWidget):
         self._notes_edit.setPlainText(photo.notes)
         self._save_button.setEnabled(True)
 
+    def set_busy(self, busy: bool) -> None:
+        if busy:
+            self._save_button.setEnabled(False)
+        else:
+            self._save_button.setEnabled(bool(self._photo_id))
+
     def clear(self) -> None:
         self._photo_id = ""
         self._info_label.setText("未选择照片")

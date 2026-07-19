@@ -11,28 +11,21 @@ class _TaskSignals(QObject):
 
 
 class _Runnable(QRunnable):
-    def __init__(self, fn: Callable[[], Any]) -> None:
+    def __init__(self, fn: Callable[[], Any], signals: _TaskSignals) -> None:
         super().__init__()
         self._fn = fn
-        self.signals = _TaskSignals()
-        self.setAutoDelete(False)  # keep alive until we clean up
+        self.signals = signals
+        self.setAutoDelete(False)
 
     def run(self) -> None:
         try:
             result = self._fn()
             self.signals.finished.emit(result)
         except Exception as exc:
-            msg = f"后台任务失败: {exc}"
-            self.signals.error.emit(msg)
+            self.signals.error.emit(f"后台任务失败: {exc}")
 
 
 class WorkerRunner(QObject):
-    """Runs callables on the global thread pool.
-
-    Per-task *on_finished* / *on_error* are connected before start
-    and disconnected after first fire so old callbacks never leak.
-    """
-
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._pool = QThreadPool.globalInstance()
@@ -43,25 +36,33 @@ class WorkerRunner(QObject):
         on_finished: Callable[[object], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
-        task = _Runnable(fn)
+        signals = _TaskSignals()
+        task = _Runnable(fn, signals)
 
         def _cleanup() -> None:
-            """Disconnect all handlers and allow GC."""
             with contextlib.suppress(RuntimeError):
-                task.signals.finished.disconnect()
+                signals.finished.disconnect()
             with contextlib.suppress(RuntimeError):
-                task.signals.error.disconnect()
+                signals.error.disconnect()
 
         def _on_fin(result: object) -> None:
-            if on_finished is not None:
-                on_finished(result)
-            _cleanup()
+            try:
+                if on_finished is not None:
+                    on_finished(result)
+            except Exception:
+                pass  # user callback must not break cleanup
+            finally:
+                _cleanup()
 
         def _on_err(msg: str) -> None:
-            if on_error is not None:
-                on_error(msg)
-            _cleanup()
+            try:
+                if on_error is not None:
+                    on_error(msg)
+            except Exception:
+                pass
+            finally:
+                _cleanup()
 
-        task.signals.finished.connect(_on_fin)
-        task.signals.error.connect(_on_err)
+        signals.finished.connect(_on_fin)
+        signals.error.connect(_on_err)
         self._pool.start(task)

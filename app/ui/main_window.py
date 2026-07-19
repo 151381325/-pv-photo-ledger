@@ -2,6 +2,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -42,6 +43,7 @@ class MainWindow(QMainWindow):
         self._all_photos: tuple[PhotoRecord, ...] = ()
         self._filters = LedgerFilters()
         self._selected_ids: set[str] = set()
+        self._syncing_selection = False
 
         # --- toolbar ---
         self.import_button = ImportButton()
@@ -51,6 +53,7 @@ class MainWindow(QMainWindow):
         self._table_btn = QPushButton("列表视图")
         self._delete_btn = QPushButton("删除选中")
 
+        self._status_label = QLabel("")
         self._toolbar_buttons = [
             self.import_button, self._grid_btn, self._table_btn, self._delete_btn,
         ]
@@ -60,6 +63,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._grid_btn)
         toolbar.addWidget(self._table_btn)
         toolbar.addWidget(self._delete_btn)
+        toolbar.addWidget(self._status_label)
         toolbar.addStretch()
 
         # --- filters (left) ---
@@ -130,12 +134,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _set_busy(self, busy: bool) -> None:
+        self._status_label.setText("处理中…" if busy else "")
         for btn in self._toolbar_buttons:
             btn.setEnabled(not busy)
-        self._editor._save_button.setEnabled(not busy)
-        self._batch_editor.confirm_button.setEnabled(
-            not busy and len(self._batch_editor.photo_ids) > 0
-        )
+        self._editor.set_busy(busy)
+        if not busy:
+            n = len(self._batch_editor.photo_ids)
+            self._batch_editor.confirm_button.setEnabled(n > 0)
 
     # ------------------------------------------------------------------
     # internal
@@ -147,11 +152,21 @@ class MainWindow(QMainWindow):
 
     def _apply_filters(self) -> None:
         filtered = filter_photos(self._all_photos, self._filters)
-        self._grid.set_photos(filtered)
-        self._table.set_photos(filtered)
-        # Remove selected IDs that are no longer visible
         visible_ids = {p.id for p in filtered}
         self._selected_ids &= visible_ids
+
+        # Rebuild views
+        self._grid.set_photos(filtered)
+        self._table.set_photos(filtered)
+
+        # Restore visible selection on both views (QSignalBlocker avoids loops)
+        self._syncing_selection = True
+        try:
+            self._grid.set_selected_ids(self._selected_ids)
+            self._table.set_selected_ids(self._selected_ids)
+        finally:
+            self._syncing_selection = False
+
         self._sync_batch_editor()
 
     def _sync_batch_editor(self) -> None:
@@ -161,34 +176,41 @@ class MainWindow(QMainWindow):
         else:
             self._batch_editor.set_photos(())
 
-    def _sync_grid_table_selection(self) -> None:
-        """Keep grid and table selection in sync."""
-        # Grid → table
-        pass  # selection_changed signals handle this naturally
-
     # ------------------------------------------------------------------
-    # selection
+    # selection — bidirectional sync
     # ------------------------------------------------------------------
 
     def _on_grid_selection(self, ids: tuple[str, ...]) -> None:
+        if self._syncing_selection:
+            return
         self._selected_ids = set(ids)
+        self._syncing_selection = True
+        try:
+            self._table.set_selected_ids(self._selected_ids)
+        finally:
+            self._syncing_selection = False
         self._sync_batch_editor()
 
     def _on_table_selection(self, ids: tuple[str, ...]) -> None:
+        if self._syncing_selection:
+            return
         self._selected_ids = set(ids)
+        self._syncing_selection = True
+        try:
+            self._grid.set_selected_ids(self._selected_ids)
+        finally:
+            self._syncing_selection = False
         self._sync_batch_editor()
 
     # ------------------------------------------------------------------
-    # import (file dialog in main thread, work in background)
+    # import
     # ------------------------------------------------------------------
 
     def _on_import_clicked(self) -> None:
         from PySide6.QtWidgets import QFileDialog
 
         paths_str, _ = QFileDialog.getOpenFileNames(
-            self,
-            "选择施工照片",
-            "",
+            self, "选择施工照片", "",
             "施工照片 (*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG)",
         )
         if not paths_str:
@@ -266,7 +288,6 @@ class MainWindow(QMainWindow):
         ids = self._batch_editor.photo_ids
         if not ids:
             return
-
         self._set_busy(True)
 
         def _task() -> None:
@@ -291,14 +312,14 @@ class MainWindow(QMainWindow):
         if not ids:
             return
 
-        result = self._controller.confirm_and_delete(ids)
-        if result is None:
-            return  # cancelled
+        confirmed = self._controller.confirm_delete(ids)
+        if confirmed is None:
+            return
 
         self._set_busy(True)
 
         def _task() -> object:
-            return result
+            return self._controller.delete_confirmed(confirmed)
 
         def _on_done(r: object) -> None:
             results = r  # type: ignore[assignment]

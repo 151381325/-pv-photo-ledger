@@ -52,5 +52,12 @@ class PhotoGrid(QWidget):
                 ids.append(photo_id)
         return tuple(ids)
 
+    def set_selected_ids(self, ids: set[str]) -> None:
+        self._list.clearSelection()
+        for row in range(self._list.count()):
+            item = self._list.item(row)
+            if item and item.data(Qt.UserRole) in ids:
+                item.setSelected(True)
+
     def _emit_selection(self) -> None:
         self.selection_changed.emit(self.selected_ids())
