@@ -29,6 +29,11 @@ class WorkerRunner(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._pool = QThreadPool.globalInstance()
+        self._active_tasks: set[_Runnable] = set()
+
+    @property
+    def active_task_count(self) -> int:
+        return len(self._active_tasks)
 
     def run(
         self,
@@ -38,19 +43,22 @@ class WorkerRunner(QObject):
     ) -> None:
         signals = _TaskSignals()
         task = _Runnable(fn, signals)
+        self._active_tasks.add(task)
 
         def _cleanup() -> None:
             with contextlib.suppress(RuntimeError):
                 signals.finished.disconnect()
             with contextlib.suppress(RuntimeError):
                 signals.error.disconnect()
+            self._active_tasks.discard(task)
 
         def _on_fin(result: object) -> None:
             try:
                 if on_finished is not None:
                     on_finished(result)
-            except Exception:
-                pass  # user callback must not break cleanup
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(f"界面更新失败: {exc}")
             finally:
                 _cleanup()
 

@@ -137,10 +137,14 @@ class MainWindow(QMainWindow):
         self._status_label.setText("处理中…" if busy else "")
         for btn in self._toolbar_buttons:
             btn.setEnabled(not busy)
-        self._editor.set_busy(busy)
-        if not busy:
-            n = len(self._batch_editor.photo_ids)
-            self._batch_editor.confirm_button.setEnabled(n > 0)
+        if busy:
+            self._editor.set_busy(True)
+            self._batch_editor.confirm_button.setEnabled(False)
+        else:
+            self._editor.set_busy(False)
+            self._batch_editor.confirm_button.setEnabled(
+                len(self._batch_editor.photo_ids) > 0
+            )
 
     # ------------------------------------------------------------------
     # internal
@@ -155,13 +159,10 @@ class MainWindow(QMainWindow):
         visible_ids = {p.id for p in filtered}
         self._selected_ids &= visible_ids
 
-        # Rebuild views
-        self._grid.set_photos(filtered)
-        self._table.set_photos(filtered)
-
-        # Restore visible selection on both views (QSignalBlocker avoids loops)
         self._syncing_selection = True
         try:
+            self._grid.set_photos(filtered)
+            self._table.set_photos(filtered)
             self._grid.set_selected_ids(self._selected_ids)
             self._table.set_selected_ids(self._selected_ids)
         finally:
@@ -228,20 +229,24 @@ class MainWindow(QMainWindow):
                 db.close()
 
         def _on_done(result: object) -> None:
-            from app.domain.models import ImportResult
-            r: ImportResult = result  # type: ignore[assignment]
-            self.import_button.setText(
-                f"成功 {len(r.imported)}  "
-                f"跳过 {len(r.skipped)}  "
-                f"失败 {len(r.failures)}"
-            )
-            self.import_button.imported.emit(r.imported)
-            self._refresh()
-            self._set_busy(False)
+            try:
+                from app.domain.models import ImportResult
+                r: ImportResult = result  # type: ignore[assignment]
+                self.import_button.setText(
+                    f"成功 {len(r.imported)}  "
+                    f"跳过 {len(r.skipped)}  "
+                    f"失败 {len(r.failures)}"
+                )
+                self.import_button.imported.emit(r.imported)
+                self._refresh()
+            finally:
+                self._set_busy(False)
 
         def _on_error(msg: str) -> None:
-            QMessageBox.warning(self, "导入失败", msg)
-            self._set_busy(False)
+            try:
+                QMessageBox.warning(self, "导入失败", msg)
+            finally:
+                self._set_busy(False)
 
         self._runner.run(_import_task, on_finished=_on_done, on_error=_on_error)
 
@@ -270,12 +275,16 @@ class MainWindow(QMainWindow):
             self._controller.update_photo(photo_id, patch)
 
         def _on_done(_: object) -> None:
-            self._refresh()
-            self._set_busy(False)
+            try:
+                self._refresh()
+            finally:
+                self._set_busy(False)
 
         def _on_error(msg: str) -> None:
-            QMessageBox.warning(self, "保存失败", msg)
-            self._set_busy(False)
+            try:
+                QMessageBox.warning(self, "保存失败", msg)
+            finally:
+                self._set_busy(False)
 
         self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
 
@@ -294,12 +303,16 @@ class MainWindow(QMainWindow):
             self._controller.batch_update(ids, patch)
 
         def _on_done(_: object) -> None:
-            self._refresh()
-            self._set_busy(False)
+            try:
+                self._refresh()
+            finally:
+                self._set_busy(False)
 
         def _on_error(msg: str) -> None:
-            QMessageBox.warning(self, "批量修改失败", msg)
-            self._set_busy(False)
+            try:
+                QMessageBox.warning(self, "批量修改失败", msg)
+            finally:
+                self._set_busy(False)
 
         self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
 
@@ -322,19 +335,23 @@ class MainWindow(QMainWindow):
             return self._controller.delete_confirmed(confirmed)
 
         def _on_done(r: object) -> None:
-            results = r  # type: ignore[assignment]
-            cache_errors = [item for item in results if item[1] is not None]
-            if cache_errors:
-                detail = "\n".join(f"{pid}: {err}" for pid, err in cache_errors)
-                QMessageBox.warning(
-                    self, "部分清理失败",
-                    f"台账记录已删除，但部分缩略图清理失败:\n{detail}",
-                )
-            self._refresh()
-            self._set_busy(False)
+            try:
+                results = r  # type: ignore[assignment]
+                cache_errors = [item for item in results if item[1] is not None]
+                if cache_errors:
+                    detail = "\n".join(f"{pid}: {err}" for pid, err in cache_errors)
+                    QMessageBox.warning(
+                        self, "部分清理失败",
+                        f"台账记录已删除，但部分缩略图清理失败:\n{detail}",
+                    )
+                self._refresh()
+            finally:
+                self._set_busy(False)
 
         def _on_error(msg: str) -> None:
-            QMessageBox.warning(self, "删除失败", msg)
-            self._set_busy(False)
+            try:
+                QMessageBox.warning(self, "删除失败", msg)
+            finally:
+                self._set_busy(False)
 
         self._runner.run(_task, on_finished=_on_done, on_error=_on_error)

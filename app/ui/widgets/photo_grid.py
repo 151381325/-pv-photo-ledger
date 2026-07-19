@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QListWidget, QListWidgetItem, QVBoxLayout, QWidget
 
@@ -27,7 +27,6 @@ class PhotoGrid(QWidget):
         self.setLayout(layout)
 
         self._photos: tuple[PhotoRecord, ...] = ()
-        self._selected_ids: set[str] = set()
 
     def set_photos(self, photos: Sequence[PhotoRecord]) -> None:
         self._photos = tuple(photos)
@@ -38,7 +37,6 @@ class PhotoGrid(QWidget):
             item.setText(photo.original_file_name)
             thumb = QPixmap(str(photo.thumbnail_cache_path))
             if thumb.isNull():
-                # Placeholder
                 thumb = QPixmap(_PLACEHOLDER_SIZE, _PLACEHOLDER_SIZE)
                 thumb.fill(Qt.gray)
             item.setIcon(QIcon(thumb))
@@ -53,11 +51,12 @@ class PhotoGrid(QWidget):
         return tuple(ids)
 
     def set_selected_ids(self, ids: set[str]) -> None:
-        self._list.clearSelection()
-        for row in range(self._list.count()):
-            item = self._list.item(row)
-            if item and item.data(Qt.UserRole) in ids:
-                item.setSelected(True)
+        with QSignalBlocker(self._list):
+            self._list.clearSelection()
+            for row in range(self._list.count()):
+                item = self._list.item(row)
+                if item and item.data(Qt.UserRole) in ids:
+                    item.setSelected(True)
 
     def _emit_selection(self) -> None:
         self.selection_changed.emit(self.selected_ids())

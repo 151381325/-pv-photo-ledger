@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QTableWidget,
@@ -16,7 +16,7 @@ _COLUMNS = ("序号", "拍摄日期", "原文件名", "项目名称", "施工区
 
 class LedgerTable(QWidget):
     selection_changed = Signal(tuple)
-    double_clicked = Signal(str)  # photo_id
+    double_clicked = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -67,10 +67,18 @@ class LedgerTable(QWidget):
         return tuple(ids)
 
     def set_selected_ids(self, ids: set[str]) -> None:
-        self._table.clearSelection()
-        for row in range(self._table.rowCount()):
-            if row < len(self._photos) and self._photos[row].id in ids:
-                self._table.selectRow(row)
+        with QSignalBlocker(self._table):
+            self._table.clearSelection()
+            sel_model = self._table.selectionModel()
+            if sel_model is None:
+                return
+            for row in range(self._table.rowCount()):
+                if row < len(self._photos) and self._photos[row].id in ids:
+                    sel_model.select(
+                        self._table.model().index(row, 0),
+                        QItemSelectionModel.SelectionFlag.Select
+                        | QItemSelectionModel.SelectionFlag.Rows,
+                    )
 
     def _emit_selection(self) -> None:
         self.selection_changed.emit(self.selected_ids())
