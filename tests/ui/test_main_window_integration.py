@@ -85,15 +85,25 @@ class TestSharedSelection:
     def test_view_switch_preserves_selection(self, tmp_path, qtbot):
         window = _make_window(tmp_path)
         qtbot.addWidget(window)
-        # Select in grid
+        # Select p0, p1 in grid via real widget interaction
         window._grid._list.item(0).setSelected(True)
         window._grid._list.item(1).setSelected(True)
         qtbot.waitUntil(lambda: bool(window._selected_ids), timeout=1000)
         assert window._selected_ids == {"p0", "p1"}
-        # Switch to table view
-        window._stack.setCurrentIndex(1)
-        grid_ids_now = set(window._grid.selected_ids())
-        assert grid_ids_now == {"p0", "p1"}
+
+        # Switch to table view via real button click
+        window._table_btn.click()
+        qtbot.waitUntil(
+            lambda: window._stack.currentIndex() == 1, timeout=1000,
+        )
+        assert set(window._table.selected_ids()) == {"p0", "p1"}
+
+        # Switch back to grid via real button click
+        window._grid_btn.click()
+        qtbot.waitUntil(
+            lambda: window._stack.currentIndex() == 0, timeout=1000,
+        )
+        assert set(window._grid.selected_ids()) == {"p0", "p1"}
 
 
 class TestFilterPreservesVisible:
