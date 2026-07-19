@@ -13,14 +13,18 @@ def main() -> int:
     application.setApplicationName("光伏施工照片台账")
     application.setOrganizationName("光伏施工照片台账")
 
-    db = Database.open(app_data_path() / "pv-photo-ledger.db")
+    db_path = app_data_path() / "pv-photo-ledger.db"
     thumbnail_cache = ThumbnailCache(cache_path())
-    try:
-        window = MainWindow(database=db, thumbnail_cache=thumbnail_cache)
-        window.show()
-        return application.exec()
-    finally:
-        db.close()
+
+    def connection_factory() -> Database:
+        return Database.open(db_path)
+
+    window = MainWindow(
+        connection_factory=connection_factory,
+        thumbnail_cache=thumbnail_cache,
+    )
+    window.show()
+    return application.exec()
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-import traceback
+import contextlib
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
 
 class _TaskSignals(QObject):
@@ -15,34 +15,53 @@ class _Runnable(QRunnable):
         super().__init__()
         self._fn = fn
         self.signals = _TaskSignals()
+        self.setAutoDelete(False)  # keep alive until we clean up
 
     def run(self) -> None:
         try:
             result = self._fn()
             self.signals.finished.emit(result)
-        except Exception:
-            msg = f"后台任务失败:\n{traceback.format_exc()}"
+        except Exception as exc:
+            msg = f"后台任务失败: {exc}"
             self.signals.error.emit(msg)
 
 
 class WorkerRunner(QObject):
-    finished = Signal(object)
-    error = Signal(str)
+    """Runs callables on the global thread pool.
+
+    Per-task *on_finished* / *on_error* are connected before start
+    and disconnected after first fire so old callbacks never leak.
+    """
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._pool = QThreadPool.globalInstance()
 
-    def run(self, fn: Callable[[], Any]) -> None:
+    def run(
+        self,
+        fn: Callable[[], Any],
+        on_finished: Callable[[object], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
         task = _Runnable(fn)
-        task.signals.finished.connect(self._on_finished)
-        task.signals.error.connect(self._on_error)
+
+        def _cleanup() -> None:
+            """Disconnect all handlers and allow GC."""
+            with contextlib.suppress(RuntimeError):
+                task.signals.finished.disconnect()
+            with contextlib.suppress(RuntimeError):
+                task.signals.error.disconnect()
+
+        def _on_fin(result: object) -> None:
+            if on_finished is not None:
+                on_finished(result)
+            _cleanup()
+
+        def _on_err(msg: str) -> None:
+            if on_error is not None:
+                on_error(msg)
+            _cleanup()
+
+        task.signals.finished.connect(_on_fin)
+        task.signals.error.connect(_on_err)
         self._pool.start(task)
-
-    @Slot(object)
-    def _on_finished(self, result: object) -> None:
-        self.finished.emit(result)
-
-    @Slot(str)
-    def _on_error(self, message: str) -> None:
-        self.error.emit(message)

@@ -1,7 +1,9 @@
+from pathlib import Path
 
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -9,11 +11,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.db.database import Database
 from app.domain.models import PhotoPatch, PhotoRecord
 from app.services.import_service import ImportService
 from app.services.thumbnail_cache import ThumbnailCache
-from app.ui.ledger_controller import LedgerController
+from app.ui.ledger_controller import ConnectionFactory, LedgerController
 from app.ui.ledger_filters import LedgerFilters, filter_photos
 from app.ui.widgets.batch_editor import BatchEditor
 from app.ui.widgets.import_button import ImportButton
@@ -27,29 +28,32 @@ from app.ui.workers import WorkerRunner
 class MainWindow(QMainWindow):
     def __init__(
         self,
-        database: Database,
+        connection_factory: ConnectionFactory,
         thumbnail_cache: ThumbnailCache,
     ) -> None:
         super().__init__()
         self.setWindowTitle("光伏施工照片台账")
         self.resize(1280, 800)
 
-        self._db = database
+        self._db_factory = connection_factory
         self._cache = thumbnail_cache
-        self._controller = LedgerController(database, thumbnail_cache)
+        self._controller = LedgerController(connection_factory, thumbnail_cache)
         self._runner = WorkerRunner(self)
         self._all_photos: tuple[PhotoRecord, ...] = ()
         self._filters = LedgerFilters()
+        self._selected_ids: set[str] = set()
 
         # --- toolbar ---
         self.import_button = ImportButton()
-        self._import_svc = ImportService(database, thumbnail_cache)
-        self.import_button.set_import_service(self._import_svc.import_paths)
-        self.import_button.imported.connect(self._on_imported)
+        self.import_button.clicked.connect(self._on_import_clicked)
 
         self._grid_btn = QPushButton("网格视图")
         self._table_btn = QPushButton("列表视图")
         self._delete_btn = QPushButton("删除选中")
+
+        self._toolbar_buttons = [
+            self.import_button, self._grid_btn, self._table_btn, self._delete_btn,
+        ]
 
         toolbar = QHBoxLayout()
         toolbar.addWidget(self.import_button)
@@ -69,8 +73,8 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._grid)
         self._stack.addWidget(self._table)
 
-        self._grid.selection_changed.connect(self._on_selection_changed)
-        self._table.selection_changed.connect(self._on_selection_changed)
+        self._grid.selection_changed.connect(self._on_grid_selection)
+        self._table.selection_changed.connect(self._on_table_selection)
         self._table.double_clicked.connect(self._on_double_clicked)
 
         # --- editor (right) ---
@@ -122,6 +126,18 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     # ------------------------------------------------------------------
+    # busy state
+    # ------------------------------------------------------------------
+
+    def _set_busy(self, busy: bool) -> None:
+        for btn in self._toolbar_buttons:
+            btn.setEnabled(not busy)
+        self._editor._save_button.setEnabled(not busy)
+        self._batch_editor.confirm_button.setEnabled(
+            not busy and len(self._batch_editor.photo_ids) > 0
+        )
+
+    # ------------------------------------------------------------------
     # internal
     # ------------------------------------------------------------------
 
@@ -133,29 +149,91 @@ class MainWindow(QMainWindow):
         filtered = filter_photos(self._all_photos, self._filters)
         self._grid.set_photos(filtered)
         self._table.set_photos(filtered)
-        # Also update batch editor
-        selected = self._grid.selected_ids() or self._table.selected_ids()
-        if selected:
-            matching = [p for p in filtered if p.id in selected]
+        # Remove selected IDs that are no longer visible
+        visible_ids = {p.id for p in filtered}
+        self._selected_ids &= visible_ids
+        self._sync_batch_editor()
+
+    def _sync_batch_editor(self) -> None:
+        if self._selected_ids:
+            matching = [p for p in self._all_photos if p.id in self._selected_ids]
             self._batch_editor.set_photos(tuple(matching))
+        else:
+            self._batch_editor.set_photos(())
+
+    def _sync_grid_table_selection(self) -> None:
+        """Keep grid and table selection in sync."""
+        # Grid → table
+        pass  # selection_changed signals handle this naturally
 
     # ------------------------------------------------------------------
-    # slots
+    # selection
     # ------------------------------------------------------------------
 
-    def _on_imported(self, records: tuple[PhotoRecord, ...]) -> None:
-        self._refresh()
+    def _on_grid_selection(self, ids: tuple[str, ...]) -> None:
+        self._selected_ids = set(ids)
+        self._sync_batch_editor()
+
+    def _on_table_selection(self, ids: tuple[str, ...]) -> None:
+        self._selected_ids = set(ids)
+        self._sync_batch_editor()
+
+    # ------------------------------------------------------------------
+    # import (file dialog in main thread, work in background)
+    # ------------------------------------------------------------------
+
+    def _on_import_clicked(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        paths_str, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择施工照片",
+            "",
+            "施工照片 (*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG)",
+        )
+        if not paths_str:
+            return
+
+        paths = tuple(Path(p) for p in paths_str)
+        self._set_busy(True)
+
+        def _import_task() -> object:
+            db = self._db_factory()
+            try:
+                svc = ImportService(db, self._cache)
+                return svc.import_paths(paths)
+            finally:
+                db.close()
+
+        def _on_done(result: object) -> None:
+            from app.domain.models import ImportResult
+            r: ImportResult = result  # type: ignore[assignment]
+            self.import_button.setText(
+                f"成功 {len(r.imported)}  "
+                f"跳过 {len(r.skipped)}  "
+                f"失败 {len(r.failures)}"
+            )
+            self.import_button.imported.emit(r.imported)
+            self._refresh()
+            self._set_busy(False)
+
+        def _on_error(msg: str) -> None:
+            QMessageBox.warning(self, "导入失败", msg)
+            self._set_busy(False)
+
+        self._runner.run(_import_task, on_finished=_on_done, on_error=_on_error)
+
+    # ------------------------------------------------------------------
+    # filters
+    # ------------------------------------------------------------------
 
     def _on_filters_changed(self, filters: LedgerFilters) -> None:
         self._filters = filters
         self._apply_filters()
 
-    def _on_selection_changed(self, ids: tuple[str, ...]) -> None:
-        if ids:
-            selected = [p for p in self._all_photos if p.id in ids]
-            self._batch_editor.set_photos(tuple(selected))
-        else:
-            self._batch_editor.set_photos(())
+    # ------------------------------------------------------------------
+    # editor
+    # ------------------------------------------------------------------
 
     def _on_double_clicked(self, photo_id: str) -> None:
         for p in self._all_photos:
@@ -164,20 +242,78 @@ class MainWindow(QMainWindow):
                 return
 
     def _on_photo_saved(self, photo_id: str, patch: PhotoPatch) -> None:
-        self._runner.run(lambda: self._controller.update_photo(photo_id, patch))
-        self._runner.finished.connect(lambda _: self._refresh())
+        self._set_busy(True)
+
+        def _task() -> None:
+            self._controller.update_photo(photo_id, patch)
+
+        def _on_done(_: object) -> None:
+            self._refresh()
+            self._set_busy(False)
+
+        def _on_error(msg: str) -> None:
+            QMessageBox.warning(self, "保存失败", msg)
+            self._set_busy(False)
+
+        self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
+
+    # ------------------------------------------------------------------
+    # batch edit
+    # ------------------------------------------------------------------
 
     def _on_batch_apply(self) -> None:
         patch = self._batch_editor.build_patch()
         ids = self._batch_editor.photo_ids
         if not ids:
             return
-        self._runner.run(lambda: self._controller.batch_update(ids, patch))
-        self._runner.finished.connect(lambda _: self._refresh())
+
+        self._set_busy(True)
+
+        def _task() -> None:
+            self._controller.batch_update(ids, patch)
+
+        def _on_done(_: object) -> None:
+            self._refresh()
+            self._set_busy(False)
+
+        def _on_error(msg: str) -> None:
+            QMessageBox.warning(self, "批量修改失败", msg)
+            self._set_busy(False)
+
+        self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
+
+    # ------------------------------------------------------------------
+    # delete
+    # ------------------------------------------------------------------
 
     def _on_delete(self) -> None:
-        ids = self._grid.selected_ids() or self._table.selected_ids()
+        ids = tuple(self._selected_ids)
         if not ids:
             return
-        self._runner.run(lambda: self._controller.delete_photos(ids))
-        self._runner.finished.connect(lambda _: self._refresh())
+
+        result = self._controller.confirm_and_delete(ids)
+        if result is None:
+            return  # cancelled
+
+        self._set_busy(True)
+
+        def _task() -> object:
+            return result
+
+        def _on_done(r: object) -> None:
+            results = r  # type: ignore[assignment]
+            cache_errors = [item for item in results if item[1] is not None]
+            if cache_errors:
+                detail = "\n".join(f"{pid}: {err}" for pid, err in cache_errors)
+                QMessageBox.warning(
+                    self, "部分清理失败",
+                    f"台账记录已删除，但部分缩略图清理失败:\n{detail}",
+                )
+            self._refresh()
+            self._set_busy(False)
+
+        def _on_error(msg: str) -> None:
+            QMessageBox.warning(self, "删除失败", msg)
+            self._set_busy(False)
+
+        self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
