@@ -1,0 +1,34 @@
+[project]
+name = "pv-photo-ledger"
+version = "0.1.0"
+description = "Windows photovoltaic construction photo ledger"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "openpyxl>=3.1,<4",
+  "pillow>=11,<13",
+  "pyside6>=6.11,<6.12",
+]
+
+[dependency-groups]
+dev = [
+  "pyinstaller>=6.21,<7",
+  "pytest>=8,<10",
+  "pytest-qt>=4.5,<5",
+  "ruff>=0.12,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+qt_api = "pyside6"
+testpaths = ["tests"]
+addopts = "-ra"
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
