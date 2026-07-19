@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+
+# Frontend build and test output
+dist/
+coverage/
+
+# Rust and Tauri build output
+src-tauri/target/
+target/
+
+# Claude Code local permissions
+.claude/settings.local.json
+
+# Local application data and thumbnail cache
+*.db
+*.db-shm
+*.db-wal
+thumbnail-cache/
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+.npmrc
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+
+# Editors and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Keep reproducible application dependency locks tracked:
+# package-lock.json
+# src-tauri/Cargo.lock
