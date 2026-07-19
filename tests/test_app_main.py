@@ -8,6 +8,9 @@ class SpyDatabase:
     def __init__(self) -> None:
         self.close_calls = 0
 
+    def list_photos(self) -> list:
+        return []
+
     def close(self) -> None:
         self.close_calls += 1
 
@@ -29,6 +32,7 @@ class TestMainAppSetup:
         app = QApplication.instance()
         monkeypatch.setattr(app, "exec", lambda: 0)
         monkeypatch.setattr("app.main.app_data_path", lambda: tmp_path)
+        monkeypatch.setattr("app.main.cache_path", lambda: tmp_path)
 
         from app.main import main
 
@@ -41,6 +45,7 @@ class TestMainAppSetup:
         app = QApplication.instance()
         monkeypatch.setattr(app, "exec", lambda: 0)
         monkeypatch.setattr("app.main.app_data_path", lambda: tmp_path)
+        monkeypatch.setattr("app.main.cache_path", lambda: tmp_path)
 
         from app.main import main
 
@@ -57,6 +62,7 @@ class TestDatabaseCloseGuarantee:
         app = QApplication.instance()
         monkeypatch.setattr(app, "exec", lambda: 0)
         monkeypatch.setattr("app.main.app_data_path", lambda: tmp_path)
+        monkeypatch.setattr("app.main.cache_path", lambda: tmp_path)
         monkeypatch.setattr("app.main.Database", _spy_factory(spy))
 
         from app.main import main
@@ -75,6 +81,7 @@ class TestDatabaseCloseGuarantee:
 
         monkeypatch.setattr(app, "exec", _raise)
         monkeypatch.setattr("app.main.app_data_path", lambda: tmp_path)
+        monkeypatch.setattr("app.main.cache_path", lambda: tmp_path)
         monkeypatch.setattr("app.main.Database", _spy_factory(spy))
 
         from app.main import main
