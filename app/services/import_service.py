@@ -97,12 +97,17 @@ class ImportService:
             # --- database insert ---
             try:
                 self._db.insert_photo(record)
-            except sqlite3.IntegrityError:
+            except sqlite3.IntegrityError as exc:
                 cleanup_tag = _safe_delete(self._cache, photo_id, "唯一冲突后清理")
-                reason = "已导入，已跳过"
-                if cleanup_tag:
-                    reason += f" {cleanup_tag}"
-                skipped.append(resolved)
+                if cleanup_tag is None:
+                    skipped.append(resolved)
+                else:
+                    failures.append(
+                        ImportFailure(
+                            path=resolved,
+                            reason=f"唯一冲突({exc})，缩略图清理失败: {cleanup_tag}",
+                        )
+                    )
                 continue
             except Exception as exc:
                 cleanup_tag = _safe_delete(self._cache, photo_id, "数据库写入失败后清理")

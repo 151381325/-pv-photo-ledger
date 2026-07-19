@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 from PIL import Image
@@ -361,7 +362,11 @@ class TestDbWriteFailureCleanup:
 
         # bad_thumb → failures, good → imported
         assert len(result.failures) == 1
-        assert "缩略图" in result.failures[0].reason
+        reason = result.failures[0].reason
+        assert "缩略图创建失败" in reason
+        assert "simulated create failure" in reason
+        assert "清理异常" in reason
+        assert "simulated delete failure" in reason
         assert len(result.imported) == 1
         assert result.imported[0].source_path == good.resolve()
 
@@ -416,8 +421,13 @@ class TestDbWriteFailureCleanup:
         # Must not raise
         result = svc.import_paths((bad_db, good))
 
-        # bad_db → failures
-        assert len(result.failures) >= 1
+        # bad_db → failures with both original and cleanup errors
+        assert len(result.failures) == 1
+        reason = result.failures[0].reason
+        assert "数据库写入失败" in reason
+        assert "simulated DB write failure" in reason
+        assert "清理异常" in reason
+        assert "simulated delete failure" in reason
         # good → imported
         assert len(result.imported) == 1
         assert result.imported[0].source_path == good.resolve()
@@ -425,6 +435,129 @@ class TestDbWriteFailureCleanup:
         # Both sources intact
         assert bad_db.read_bytes() == original_bad
         assert good.read_bytes() == original_good
+        db.close()
+
+    def test_partial_thumb_failure_before_successful(self, tmp_path: Path):
+        """Partial-thumbnail failure as first photo: goes to failures,
+        partial file deleted, subsequent photo succeeds, all sources intact."""
+        db = Database.open(tmp_path / "ledger.db")
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        bad_thumb = tmp_path / "bad_thumb.JPG"
+        good = tmp_path / "good.JPG"
+        _make_jpeg(bad_thumb)
+        _make_jpeg(good)
+        original_bad = bad_thumb.read_bytes()
+        original_good = good.read_bytes()
+
+        fail_path = bad_thumb.resolve()
+        real_create = cache.create
+        partial_files: list[Path] = []
+
+        def failing_create(photo_id, source_path):
+            if source_path.resolve() == fail_path:
+                thumb = cache_root / f"{photo_id}.jpg"
+                thumb.parent.mkdir(parents=True, exist_ok=True)
+                thumb.write_bytes(b"partial")
+                partial_files.append(thumb)
+                raise OSError("simulated thumbnail write failure")
+            return real_create(photo_id, source_path)
+
+        cache.create = failing_create  # type: ignore[method-assign]
+
+        svc = ImportService(db, cache)
+        # bad_thumb is FIRST, good is second
+        result = svc.import_paths((bad_thumb, good))
+
+        # (a) First photo in failures
+        assert len(result.failures) == 1
+        assert "缩略图" in result.failures[0].reason
+        assert result.failures[0].path == fail_path
+        # (b) Partial thumbnail deleted
+        assert len(partial_files) == 1
+        assert not partial_files[0].exists(), "partial thumbnail not cleaned up"
+        # (c) Second photo imported + in DB
+        assert len(result.imported) == 1
+        assert result.imported[0].source_path == good.resolve()
+        assert len(db.list_photos()) == 1
+        # (d) All source bytes unchanged
+        assert bad_thumb.read_bytes() == original_bad
+        assert good.read_bytes() == original_good
+        db.close()
+
+    def test_integrity_error_with_delete_fail_goes_to_failures(self, tmp_path: Path):
+        """IntegrityError + cache.delete failure → failures (not skipped),
+        reason contains both errors, subsequent photo still succeeds."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        first_src = tmp_path / "first.JPG"
+        second_src = tmp_path / "second.JPG"
+        _make_jpeg(first_src)
+        _make_jpeg(second_src)
+        original_first = first_src.read_bytes()
+        original_second = second_src.read_bytes()
+
+        # Pre-existing thumbnail that must survive
+        existing_thumb = cache_root / "existing.jpg"
+        cache_root.mkdir(parents=True, exist_ok=True)
+        _make_jpeg(existing_thumb, 100, 100)
+
+        # Spy DB: list_photos hides the duplicate so Python check passes,
+        # but insert_photo raises IntegrityError to exercise the DB branch.
+        duplicate_path = first_src.resolve()
+
+        class SpyDB:
+            def __init__(self, real_db):
+                self._real = real_db
+
+            def list_photos(self):
+                # Return real photos but hide only the duplicate to bypass
+                # the Python-level check.  Other records (second photo)
+                # are returned normally so the re-read loop finds them.
+                return [
+                    r for r in self._real.list_photos()
+                    if r.source_path != duplicate_path
+                ]
+
+            def insert_photo(self, record):
+                if record.source_path == duplicate_path:
+                    raise sqlite3.IntegrityError(
+                        "UNIQUE constraint failed: photos.source_path"
+                    )
+                return self._real.insert_photo(record)
+
+            def close(self):
+                self._real.close()
+
+        # Make delete fail too
+        def failing_delete(photo_id):
+            raise PermissionError("simulated delete failure")
+
+        cache.delete = failing_delete  # type: ignore[method-assign]
+
+        spy_db = SpyDB(db)
+        svc = ImportService(spy_db, cache)
+        r2 = svc.import_paths((first_src, second_src))
+
+        # (a) First goes to failures, not skipped
+        assert len(r2.failures) == 1
+        assert len(r2.skipped) == 0
+        reason = r2.failures[0].reason
+        assert "唯一冲突" in reason
+        assert "清理异常" in reason
+        assert "simulated delete failure" in reason
+        # (b & c) Second photo succeeds
+        assert len(r2.imported) == 1
+        assert r2.imported[0].source_path == second_src.resolve()
+        # (d) Sources unchanged
+        assert first_src.read_bytes() == original_first
+        assert second_src.read_bytes() == original_second
+        # Existing thumbnails intact
+        assert existing_thumb.exists()
         db.close()
 
 
