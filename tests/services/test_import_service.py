@@ -225,6 +225,7 @@ class TestDbWriteFailureCleanup:
         existing_thumb_dir.mkdir(parents=True, exist_ok=True)
         existing_thumb = existing_thumb_dir / "existing.jpg"
         _make_jpeg(existing_thumb, 100, 100)
+        original_thumb_bytes = existing_thumb.read_bytes()
 
         class SpyDB:
             def __init__(self, real_db):
@@ -248,11 +249,11 @@ class TestDbWriteFailureCleanup:
         assert len(result.skipped) == 0
         assert src.read_bytes() == original_bytes
 
-        # Only the pre-existing thumbnail should remain
+        # Only the pre-existing thumbnail should remain, bytes unchanged
         thumb_files = list(cache_root.glob("*.jpg"))
         assert len(thumb_files) == 1
         assert thumb_files[0].name == "existing.jpg"
-        assert existing_thumb.exists()
+        assert existing_thumb.read_bytes() == original_thumb_bytes
 
         db.close()
 
@@ -505,6 +506,7 @@ class TestDbWriteFailureCleanup:
         existing_thumb = cache_root / "existing.jpg"
         cache_root.mkdir(parents=True, exist_ok=True)
         _make_jpeg(existing_thumb, 100, 100)
+        original_thumb_bytes = existing_thumb.read_bytes()
 
         # Spy DB: list_photos hides the duplicate so Python check passes,
         # but insert_photo raises IntegrityError to exercise the DB branch.
@@ -543,11 +545,12 @@ class TestDbWriteFailureCleanup:
         svc = ImportService(spy_db, cache)
         r2 = svc.import_paths((first_src, second_src))
 
-        # (a) First goes to failures, not skipped
+        # (a) First goes to failures, not skipped; reason contains full original error
         assert len(r2.failures) == 1
         assert len(r2.skipped) == 0
         reason = r2.failures[0].reason
         assert "唯一冲突" in reason
+        assert "UNIQUE constraint failed: photos.source_path" in reason
         assert "清理异常" in reason
         assert "simulated delete failure" in reason
         # (b & c) Second photo succeeds
@@ -556,8 +559,78 @@ class TestDbWriteFailureCleanup:
         # (d) Sources unchanged
         assert first_src.read_bytes() == original_first
         assert second_src.read_bytes() == original_second
-        # Existing thumbnails intact
-        assert existing_thumb.exists()
+        # Existing thumbnail bytes unchanged
+        assert existing_thumb.read_bytes() == original_thumb_bytes
+        db.close()
+
+    def test_integrity_error_with_successful_cleanup_is_skipped(self, tmp_path: Path):
+        """IntegrityError + cache.delete success → skipped (not failures),
+        new thumbnail deleted, subsequent photo succeeds, sources intact."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        first_src = tmp_path / "first.JPG"
+        second_src = tmp_path / "second.JPG"
+        _make_jpeg(first_src)
+        _make_jpeg(second_src)
+        original_first = first_src.read_bytes()
+        original_second = second_src.read_bytes()
+
+        duplicate_path = first_src.resolve()
+        created_thumbs: list[Path] = []
+        real_create = cache.create
+
+        # Wrap create to capture the thumbnail path for the duplicate photo
+        def tracking_create(photo_id, source_path):
+            thumb = real_create(photo_id, source_path)
+            if source_path.resolve() == duplicate_path:
+                created_thumbs.append(thumb)
+            return thumb
+
+        cache.create = tracking_create  # type: ignore[method-assign]
+
+        class SpyDB:
+            def __init__(self, real_db):
+                self._real = real_db
+
+            def list_photos(self):
+                # Hide the duplicate to bypass Python-level check
+                return [
+                    r for r in self._real.list_photos()
+                    if r.source_path != duplicate_path
+                ]
+
+            def insert_photo(self, record):
+                if record.source_path == duplicate_path:
+                    raise sqlite3.IntegrityError(
+                        "UNIQUE constraint failed: photos.source_path"
+                    )
+                return self._real.insert_photo(record)
+
+            def close(self):
+                self._real.close()
+
+        spy_db = SpyDB(db)
+        svc = ImportService(spy_db, cache)
+        r2 = svc.import_paths((first_src, second_src))
+
+        # First must be skipped, not failure (cleanup succeeded)
+        assert len(r2.skipped) == 1
+        assert len(r2.failures) == 0
+        # The new thumbnail created during this attempt must be deleted
+        assert len(created_thumbs) == 1
+        assert not created_thumbs[0].exists(), (
+            "thumbnail from integrity-error attempt was not cleaned up"
+        )
+        # Second photo succeeds
+        assert len(r2.imported) == 1
+        assert r2.imported[0].source_path == second_src.resolve()
+        assert len(db.list_photos()) == 1
+        # All source bytes unchanged
+        assert first_src.read_bytes() == original_first
+        assert second_src.read_bytes() == original_second
         db.close()
 
 
