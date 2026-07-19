@@ -11,8 +11,11 @@ class ThumbnailCache:
         """Return the cache path for a photo_id, guarding against traversal."""
         safe = photo_id.replace("\\", "/").lstrip("/")
         candidate = (self._root / f"{safe}.jpg").resolve()
-        if not str(candidate).startswith(str(self._root)):
-            raise ValueError(f"缓存路径越界: {photo_id}")
+        try:
+            if not candidate.is_relative_to(self._root):
+                raise ValueError(f"缓存路径越界: {photo_id}")
+        except ValueError:
+            raise ValueError(f"缓存路径越界: {photo_id}") from None
         return candidate
 
     def create(self, photo_id: str, source_path: Path) -> Path:

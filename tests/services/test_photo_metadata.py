@@ -121,6 +121,19 @@ class TestCapturedAt:
         assert meta.captured_at_source == "fileModified"
         assert meta.captured_at != ""
 
+    def test_invalid_exif_date_falls_back_to_mtime(self, tmp_path: Path):
+        """EXIF DateTimeOriginal with invalid format must fall back to file mtime."""
+        p = tmp_path / "bad_exif.jpg"
+        img = Image.new("RGB", (100, 100))
+        exif = img.getexif()
+        exif[0x9003] = "not-a-valid-date"  # garbage EXIF date
+        img.save(p, "JPEG", exif=exif.tobytes())
+        known = 1750000000.0
+        os.utime(p, (known, known))
+        meta = read_photo_metadata(p)
+        assert meta.captured_at_source == "fileModified"
+        assert meta.captured_at != ""
+
 
 class TestCorruptedImage:
     def test_raises_on_corrupted_jpeg(self, tmp_path: Path):

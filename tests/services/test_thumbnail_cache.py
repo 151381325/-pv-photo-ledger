@@ -111,3 +111,50 @@ class TestThumbnailDelete:
         outside.write_text("safe")
         cache.delete("../../../outside")  # path traversal
         assert outside.exists(), "must not delete files outside cache_root"
+
+
+class TestPathTraversal:
+    """Regression: sibling-directory attacks must be blocked."""
+
+    def test_create_blocks_sibling_dir_traversal(self, tmp_path: Path):
+        src = tmp_path / "src.jpg"
+        _make_test_image(src)
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        # Sibling directory: ../thumbnails-evil/victim
+        evil = tmp_path / "thumbnails-evil"
+        evil.mkdir()
+        victim = evil / "victim.jpg"
+        victim.write_bytes(b"do-not-touch")
+
+        with pytest.raises(ValueError, match="越界"):
+            cache.create("../thumbnails-evil/victim", src)
+
+        assert victim.read_bytes() == b"do-not-touch"
+
+    def test_read_blocks_sibling_dir_traversal(self, tmp_path: Path):
+        cache_root = tmp_path / "thumbnails"
+        cache_root.mkdir()
+        cache = ThumbnailCache(cache_root)
+
+        evil = tmp_path / "thumbnails-evil"
+        evil.mkdir()
+        victim = evil / "victim.jpg"
+        victim.write_bytes(b"do-not-touch")
+
+        with pytest.raises(ValueError, match="越界"):
+            cache.read("../thumbnails-evil/victim")
+
+    def test_delete_blocks_sibling_dir_traversal(self, tmp_path: Path):
+        cache_root = tmp_path / "thumbnails"
+        cache_root.mkdir()
+        cache = ThumbnailCache(cache_root)
+
+        evil = tmp_path / "thumbnails-evil"
+        evil.mkdir()
+        victim = evil / "victim.jpg"
+        victim.write_bytes(b"do-not-touch")
+
+        cache.delete("../thumbnails-evil/victim")
+        assert victim.read_bytes() == b"do-not-touch"

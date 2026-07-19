@@ -54,7 +54,16 @@ class ImportService:
                 continue
 
             photo_id = uuid.uuid4().hex[:12]
-            thumb_path = self._cache.create(photo_id, resolved)
+
+            try:
+                thumb_path = self._cache.create(photo_id, resolved)
+            except Exception as exc:
+                # Clean up any partial file
+                self._cache.delete(photo_id)
+                failures.append(
+                    ImportFailure(path=resolved, reason=f"缩略图创建失败: {exc}")
+                )
+                continue
 
             record = PhotoRecord(
                 id=photo_id,

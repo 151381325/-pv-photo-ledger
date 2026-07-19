@@ -180,9 +180,8 @@ class TestUnsupportedFormat:
 
 
 class TestDbWriteFailureCleanup:
-    def test_thumbnail_cleaned_up_on_db_write_failure(self, tmp_path: Path):
-        """When DB insert fails after thumbnail creation, the thumbnail
-        must be deleted. Source photo must remain untouched."""
+    def test_duplicate_is_skipped_source_intact(self, tmp_path: Path):
+        """Duplicate import → skipped, source untouched, first thumbnail intact."""
         db = Database.open(tmp_path / "ledger.db")
         cache_root = tmp_path / "thumbnails"
         cache = ThumbnailCache(cache_root)
@@ -191,22 +190,128 @@ class TestDbWriteFailureCleanup:
         _make_jpeg(src)
         original_bytes = src.read_bytes()
 
-        # Insert the same photo to set up a UNIQUE conflict
         svc = ImportService(db, cache)
         r1 = svc.import_paths((src,))
         assert len(r1.imported) == 1
 
-        thumbnail_from_first = r1.imported[0].thumbnail_cache_path
-        assert thumbnail_from_first.exists()
+        first_thumb = r1.imported[0].thumbnail_cache_path
+        assert first_thumb.exists()
 
-        # Force a duplicate: close and reopen a fresh ImportService
-        # that will try to insert the same source_path again
         r2 = svc.import_paths((src,))
-        # Should be skipped, not failed
         assert len(r2.skipped) == 1
+        assert len(r2.imported) == 0
 
         # Source photo must be intact
         assert src.read_bytes() == original_bytes
+        # First thumbnail must still exist
+        assert first_thumb.exists()
+        db.close()
+
+    def test_db_insert_failure_cleans_thumbnail(self, tmp_path: Path):
+        """When DB insert raises after thumbnail creation, the new thumbnail
+        is deleted, source is untouched, and the photo goes to failures."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        src = tmp_path / "IMG.JPG"
+        _make_jpeg(src)
+        original_bytes = src.read_bytes()
+
+        # Also create a pre-existing thumbnail from a prior import
+        existing_thumb_dir = cache_root
+        existing_thumb_dir.mkdir(parents=True, exist_ok=True)
+        existing_thumb = existing_thumb_dir / "existing.jpg"
+        _make_jpeg(existing_thumb, 100, 100)
+
+        # Spy DB that raises on insert_photo
+        calls = []
+
+        class SpyDB:
+            def __init__(self, real_db):
+                self._real = real_db
+
+            def list_photos(self):
+                return self._real.list_photos()
+
+            def insert_photo(self, record):
+                calls.append(("insert", record.id))
+                raise RuntimeError("simulated DB write failure")
+
+            def close(self):
+                self._real.close()
+
+        spy_db = SpyDB(db)
+        svc = ImportService(spy_db, cache)
+        result = svc.import_paths((src,))
+
+        # Must be in failures
+        assert len(result.failures) == 1
+        assert len(result.imported) == 0
+        assert len(result.skipped) == 0
+
+        # Source must be intact
+        assert src.read_bytes() == original_bytes
+
+        # The thumbnail that was created during the failed import must be gone
+        # We can't know the exact photo_id, but verify no new thumbnails
+        # exist beyond the pre-existing one
+        thumb_files = list(cache_root.glob("*.jpg"))
+        # Only the pre-existing thumbnail should remain
+        assert len(thumb_files) == 1
+        assert thumb_files[0].name == "existing.jpg"
+
+        # The existing thumbnail must be untouched
+        assert existing_thumb.exists()
+
+        db.close()
+
+    def test_thumbnail_create_failure_adds_to_failures(self, tmp_path: Path):
+        """When thumbnail creation raises, the photo goes to failures,
+        source is untouched, and we continue to the next photo."""
+        db = Database.open(tmp_path / "ledger.db")
+        cache_root = tmp_path / "thumbnails"
+        cache = ThumbnailCache(cache_root)
+
+        src1 = tmp_path / "good.JPG"
+        src2 = tmp_path / "bad_thumb.JPG"
+        _make_jpeg(src1)
+        _make_jpeg(src2)
+        original1 = src1.read_bytes()
+        original2 = src2.read_bytes()
+
+        # Create a real cache and wrap it with a spy that fails on create
+        # for a specific source path
+        real_create = cache.create
+        fail_path = src2.resolve()
+
+        def failing_create(photo_id, source_path):
+            if source_path.resolve() == fail_path:
+                # Simulate partial write: create a dummy file first
+                thumb = cache_root / f"{photo_id}.jpg"
+                thumb.parent.mkdir(parents=True, exist_ok=True)
+                thumb.write_bytes(b"partial")
+                raise OSError("simulated thumbnail write failure")
+            return real_create(photo_id, source_path)
+
+        cache.create = failing_create  # type: ignore[method-assign]
+
+        svc = ImportService(db, cache)
+        result = svc.import_paths((src1, src2))
+
+        # src1 should succeed
+        assert len(result.imported) == 1
+        # src2 should be in failures
+        assert len(result.failures) == 1
+        assert "缩略图" in result.failures[0].reason
+
+        # Both sources intact
+        assert src1.read_bytes() == original1
+        assert src2.read_bytes() == original2
+
+        # Only 1 record in DB
+        assert len(db.list_photos()) == 1
         db.close()
 
 

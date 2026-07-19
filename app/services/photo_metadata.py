@@ -26,8 +26,10 @@ class PhotoMetadata:
 
 
 def _exif_datetime_to_iso(raw: str) -> str:
-    """Convert EXIF DateTimeOriginal (YYYY:MM:DD HH:MM:SS) to ISO 8601."""
-    return raw.replace(":", "-", 2).replace(" ", "T", 1)
+    """Convert EXIF DateTimeOriginal (YYYY:MM:DD HH:MM:SS) to ISO 8601.
+    Uses strict strptime so malformed dates raise ValueError."""
+    dt = datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
+    return dt.isoformat(timespec="seconds")
 
 
 def read_photo_metadata(path: Path) -> PhotoMetadata:
