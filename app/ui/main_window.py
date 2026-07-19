@@ -1,10 +1,11 @@
 from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
+
+from app.ui.widgets.import_button import ImportButton
 
 
 class MainWindow(QMainWindow):
@@ -13,7 +14,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("光伏施工照片台账")
         self.resize(1280, 800)
 
-        self.import_button = QPushButton("导入照片")
+        self.import_button = ImportButton()
         empty_label = QLabel("选择施工照片开始整理。")
 
         layout = QVBoxLayout()
