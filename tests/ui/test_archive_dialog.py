@@ -201,15 +201,17 @@ class TestArchiveMainWindowIntegration:
         window._selected_ids = {"x1"}
         window._archive_btn.click()
 
-        qtbot.waitUntil(lambda: len(task_threads) > 0, timeout=3000)
-        assert task_threads[0] is not main_thread
+        try:
+            qtbot.waitUntil(lambda: len(task_threads) > 0, timeout=3000)
+            assert task_threads[0] is not main_thread
 
-        # Task is running — verify busy state
-        assert "处理中" in window._status_label.text()
-        assert not window.import_button.isEnabled()
+            # Task is running — verify busy state
+            assert "处理中" in window._status_label.text()
+            assert not window.import_button.isEnabled()
+        finally:
+            # Always release the pause, even on assertion failure
+            pause.set()
 
-        # Release the pause
-        pause.set()
         qtbot.waitUntil(lambda: window._runner.active_task_count == 0, timeout=3000)
         assert window._status_label.text() == ""
         assert window.import_button.isEnabled()

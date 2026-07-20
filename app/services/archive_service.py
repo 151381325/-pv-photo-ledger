@@ -77,9 +77,11 @@ class ArchiveService:
             # --- claim + copy + verify + db ---
             rel = build_relative_path(photo)
             candidate = root / rel
+            claim = Claim(candidate)
+            db_close_error: str | None = None
 
             try:
-                with Claim(candidate) as claim:
+                with claim:
                     destination = claim.path
 
                     # --- copy ---
@@ -150,7 +152,6 @@ class ArchiveService:
 
                     # --- update database ---
                     update_error: str | None = None
-                    close_error: str | None = None
                     try:
                         db = self._db_factory()
                     except Exception as exc:
@@ -167,12 +168,12 @@ class ArchiveService:
                             try:
                                 db.close()
                             except Exception as exc:
-                                close_error = f"数据库关闭异常: {exc}"
+                                db_close_error = f"数据库关闭异常: {exc}"
 
                     if update_error is not None:
                         reason = update_error
-                        if close_error:
-                            reason += f"; {close_error}"
+                        if db_close_error:
+                            reason += f"; {db_close_error}"
                         failed.append(ArchiveItemResult(
                             photo_id=photo.id, source_path=src_path,
                             destination=destination, success=False,
@@ -180,13 +181,17 @@ class ArchiveService:
                         ))
                         continue
 
-                    if close_error is not None:
-                        warnings.append(f"{photo.id}: {close_error}")
-
+                    # --- succeeded ---
                     succeeded.append(ArchiveItemResult(
                         photo_id=photo.id, source_path=src_path,
                         destination=destination, success=True,
                     ))
+
+                # --- post-claim: fd closed, check for close errors ---
+                if claim.close_error is not None:
+                    warnings.append(f"{photo.id}: {claim.close_error}")
+                if db_close_error is not None:
+                    warnings.append(f"{photo.id}: {db_close_error}")
 
             except PermissionError as exc:
                 failed.append(ArchiveItemResult(

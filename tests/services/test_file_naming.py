@@ -168,8 +168,8 @@ class TestClaim:
         with pytest.raises(OSError):
             os.fstat(saved_fd)
 
-    def test_close_failure_on_normal_exit_raises(self, tmp_path: Path, monkeypatch):
-        """If os.close fails during normal exit, the error propagates."""
+    def test_close_failure_stored_in_close_error(self, tmp_path: Path, monkeypatch):
+        """Normal exit + close failure → close_error set, no exception raised."""
         import app.services.file_naming as fn_mod
         orig_close = os.close
         saved_fds: list[int] = []
@@ -180,17 +180,16 @@ class TestClaim:
 
         monkeypatch.setattr(fn_mod.os, "close", fail_close)
         try:
-            with (
-                pytest.raises(OSError, match="simulated close failure"),
-                Claim(tmp_path / "f.jpg"),
-            ):
+            with Claim(tmp_path / "f.jpg") as claim:
                 pass
+            assert claim.close_error is not None
+            assert "关闭" in claim.close_error
         finally:
             for fd in saved_fds:
                 with contextlib.suppress(OSError):
                     orig_close(fd)
 
-    def test_close_failure_with_business_exception_not_masked(
+    def test_close_failure_with_business_exc_not_masked(
         self, tmp_path: Path, monkeypatch,
     ):
         import app.services.file_naming as fn_mod
@@ -202,21 +201,22 @@ class TestClaim:
             raise OSError("close failed")
 
         monkeypatch.setattr(fn_mod.os, "close", fail_close)
+        claim = None
         try:
             with (
                 pytest.raises(RuntimeError, match="business error"),
-                Claim(tmp_path / "f.jpg"),
+                Claim(tmp_path / "f.jpg") as c,
             ):
+                claim = c
                 raise RuntimeError("business error")
+            # close_error must NOT be set when body raised
+            assert claim is not None and claim.close_error is None
         finally:
             for fd in saved_fds:
                 with contextlib.suppress(OSError):
                     orig_close(fd)
 
     def test_double_exit_is_safe(self, tmp_path: Path):
-        class DoubleExitTest(Exception):
-            pass
-
         claim = Claim(tmp_path / "f.jpg")
         claim.__enter__()
         claim.__exit__(None, None, None)  # first exit: closes fd

@@ -68,8 +68,14 @@ class Claim:
             shutil.copy2(src, claim.path)
             # verify, update DB...
 
-    The claim fd is held until the `with` block exits.  __exit__ is
-    idempotent — os.close failures are swallowed (best-effort).
+    The claim fd is held until the `with` block exits.
+
+    - __exit__ is idempotent (safe to call multiple times).
+    - If the `with` body raised an exception, a close failure is
+      silently dropped so the original exception is never masked.
+    - If the body completed normally but close fails, the error is
+      stored in *close_error* (str) rather than raising — the caller
+      is responsible for propagating or logging it.
     """
 
     def __init__(self, candidate: Path) -> None:
@@ -77,6 +83,7 @@ class Claim:
         self.path: Path = Path()
         self._fd: int = -1
         self._closed: bool = False
+        self.close_error: str | None = None
 
     def __enter__(self) -> "Claim":
         parent = self._candidate.parent
@@ -102,14 +109,12 @@ class Claim:
             return
         self._closed = True
         if self._fd >= 0:
+            exc_type = args[0] if args else None
             try:
                 os.close(self._fd)
-            except OSError:
-                self._fd = -1
-                exc_type, exc_value, _ = args
+            except OSError as exc:
                 if exc_type is not None:
-                    # Don't mask the original exception — ignore close error
-                    pass
+                    pass  # body exception exists — don't mask it
                 else:
-                    raise  # normal exit: close failure is diagnostic
+                    self.close_error = f"文件关闭异常: {exc}"
             self._fd = -1

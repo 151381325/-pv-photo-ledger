@@ -1,3 +1,5 @@
+import contextlib
+import os
 import threading
 from pathlib import Path
 
@@ -477,12 +479,100 @@ class TestConcurrentArchive:
             assert r.failed == ()
             assert r.unexecuted == ()
 
-        assert len(names) == 2
-        assert "a_0001.jpg" in names or any("_02" in n for n in names), f"got {names}"
+        # Build expected names from build_relative_path
+        from app.services.file_naming import build_relative_path
+        base_rel = build_relative_path(photos[0])
+        base_name = base_rel.name
+        stem = base_rel.stem
+        suffix = base_rel.suffix
+        expected = {base_name, f"{stem}_02{suffix}"}
+        assert names == expected, f"expected {expected}, got {names}"
 
         # All source bytes unchanged
         assert src_a.read_bytes() == orig_bytes["src_a"]
         assert src_b.read_bytes() == orig_bytes["src_b"]
+
+
+class TestClaimCloseFailureInService:
+    def test_copy_and_db_success_claim_close_failure_warns(self, tmp_path: Path, monkeypatch):
+        """Copy+DB succeed, Claim close fails → 1 succeeded, 0 failed, 1 warning."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src = tmp_path / "g.jpg"
+        _make_jpeg(src)
+        t = cache.create("p1", src)
+        db.insert_photo(_make_photo("p1", src, t))
+        archive_root = tmp_path / "archive"
+        archive_root.mkdir()
+
+        import app.services.file_naming as fn_mod
+        orig_close = os.close
+        saved_fds: list[int] = []
+
+        def fail_close(fd):
+            saved_fds.append(fd)
+            raise OSError("simulated claim close failure")
+
+        monkeypatch.setattr(fn_mod.os, "close", fail_close)
+        try:
+            r = ArchiveService(lambda: Database.open(db_path)).archive(
+                (db.list_photos()[0],), archive_root,
+            )
+            assert len(r.succeeded) == 1, "must succeed despite close failure"
+            assert len(r.failed) == 0, "close failure must not create duplicate failed"
+            assert len(r.warnings) == 1
+            assert "关闭" in r.warnings[0]
+        finally:
+            for fd in saved_fds:
+                with contextlib.suppress(OSError):
+                    orig_close(fd)
+
+    def test_business_fail_and_claim_close_fail_no_duplicate(self, tmp_path: Path, monkeypatch):
+        """Business failure + claim close failure → 1 failed only, no duplicate."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src = tmp_path / "g.jpg"
+        _make_jpeg(src)
+        t = cache.create("p1", src)
+        db.insert_photo(_make_photo("p1", src, t))
+        archive_root = tmp_path / "archive"
+        archive_root.mkdir()
+
+        import shutil
+
+        import app.services.file_naming as fn_mod
+        orig_close = os.close
+        saved_fds: list[int] = []
+
+        def fail_close(fd):
+            saved_fds.append(fd)
+            raise OSError("claim close failure")
+
+        def fail_copy2(s, d):
+            raise OSError("simulated copy failure")
+
+        monkeypatch.setattr(fn_mod.os, "close", fail_close)
+        monkeypatch.setattr(shutil, "copy2", fail_copy2)
+        try:
+            r = ArchiveService(lambda: Database.open(db_path)).archive(
+                (db.list_photos()[0],), archive_root,
+            )
+            assert len(r.failed) == 1, "must have exactly 1 failed"
+            assert len(r.succeeded) == 0
+            assert len(r.unexecuted) == 0
+            # All photo_ids must be disjoint
+            succeeded_ids = {i.photo_id for i in r.succeeded}
+            failed_ids = {i.photo_id for i in r.failed}
+            unexec_ids = {i.photo_id for i in r.unexecuted}
+            assert not (succeeded_ids & failed_ids), "succeeded ∩ failed must be empty"
+            assert not (succeeded_ids & unexec_ids)
+            assert not (failed_ids & unexec_ids)
+        finally:
+            for fd in saved_fds:
+                with contextlib.suppress(OSError):
+                    orig_close(fd)
 
 
 class TestStaticSafety:
