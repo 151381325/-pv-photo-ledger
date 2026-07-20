@@ -29,7 +29,7 @@ def sanitize_segment(value: str, fallback: str, max_length: int = 60) -> str:
     # Check for reserved stem (handles "CON", "CON.txt" etc.)
     stem = cleaned
     suffix = ""
-    dot_idx = cleaned.rfind(".")
+    dot_idx = cleaned.find(".")
     if dot_idx > 0:
         stem = cleaned[:dot_idx]
         suffix = cleaned[dot_idx:]

@@ -24,12 +24,11 @@ class ArchiveService:
     ) -> ArchiveBatchResult:
         root = archive_root.resolve()
         if not root.is_dir():
-            reason = f"归档目录不存在或不是目录: {root}"
             return ArchiveBatchResult(
                 succeeded=(),
                 failed=(ArchiveItemResult(
-                    photo_id="", source_path=Path(),
-                    destination=Path(), success=False, reason=reason,
+                    photo_id="", source_path=Path(), destination=Path(),
+                    success=False, reason=f"归档目录不存在或不是目录: {root}",
                 ),),
                 unexecuted=tuple(
                     ArchiveItemResult(
@@ -53,6 +52,7 @@ class ArchiveService:
                 ))
                 continue
 
+            # Source-level errors: item failure, continue
             if not photo.source_path.is_file():
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
@@ -60,46 +60,50 @@ class ArchiveService:
                 ))
                 continue
 
+            # Build path and atomically claim destination
             rel = build_relative_path(photo)
             candidate = root / rel
 
-            # Atomically claim destination
             try:
                 destination = atomic_claim_path(candidate)
             except PermissionError as exc:
+                # Can't create destination → fatal for batch
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=candidate, success=False,
-                    reason=f"无法创建目标: {exc}",
+                    reason=f"目标创建权限不足: {exc}",
                 ))
                 stopped_early = True
                 continue
             except OSError as exc:
                 if exc.errno == errno.ENOSPC:
                     stopped_early = True
+                    failed.append(ArchiveItemResult(
+                        photo_id=photo.id, source_path=photo.source_path,
+                        destination=candidate, success=False,
+                        reason="磁盘空间不足",
+                    ))
+                    continue
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=candidate, success=False,
-                    reason="磁盘空间不足" if exc.errno == errno.ENOSPC else f"目标创建失败: {exc}",
+                    reason=f"目标创建失败: {exc}",
                 ))
-                if exc.errno == errno.ENOSPC:
-                    stopped_early = True
                 continue
 
-            # Copy into claimed path
+            # Copy — keep destination on failure for manual handling / _02 retry
             try:
                 shutil.copy2(photo.source_path, destination)
-            except PermissionError as exc:
-                destination.unlink(missing_ok=True)
+            except PermissionError:
+                # Destination write error → fatal
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=destination, success=False,
-                    reason=f"权限不足: {exc}",
+                    reason="目标写入权限不足",
                 ))
                 stopped_early = True
                 continue
             except OSError as exc:
-                destination.unlink(missing_ok=True)
                 if exc.errno == errno.ENOSPC:
                     failed.append(ArchiveItemResult(
                         photo_id=photo.id, source_path=photo.source_path,
@@ -113,46 +117,42 @@ class ArchiveService:
                         destination=destination, success=False,
                         reason=f"复制失败: {exc}",
                     ))
+                # Keep destination for manual handling
                 continue
 
             # Verify copy size
-            try:
-                src_size = photo.source_path.stat().st_size
-                dst_size = destination.stat().st_size
-            except OSError:
-                failed.append(ArchiveItemResult(
-                    photo_id=photo.id, source_path=photo.source_path,
-                    destination=destination, success=False,
-                    reason="复制后无法校验文件大小",
-                ))
-                continue
-
-            if src_size != dst_size:
+            if destination.stat().st_size != photo.source_path.stat().st_size:
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=destination, success=False,
                     reason="复制后文件大小不一致",
                 ))
+                # Keep the destination file for manual handling
                 continue
 
             # Update database
             db_error: str | None = None
-            db = self._db_factory()
             try:
-                db.update_archive_info(
-                    photo.id, destination.name, destination,
-                    ArchiveStatus.ARCHIVED,
-                )
+                db = self._db_factory()
             except Exception as exc:
-                db_error = f"数据库更新失败: {exc}"
-            finally:
-                db.close()
+                db_error = f"数据库连接失败: {exc}"
+            else:
+                try:
+                    db.update_archive_info(
+                        photo.id, destination.name, destination,
+                        ArchiveStatus.ARCHIVED,
+                    )
+                except Exception as exc:
+                    db_error = f"数据库更新失败: {exc}"
+                finally:
+                    db.close()
 
             if db_error is not None:
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=destination, success=False, reason=db_error,
                 ))
+                # Keep destination — file exists but DB not updated; needs retry
                 continue
 
             succeeded.append(ArchiveItemResult(
