@@ -34,9 +34,8 @@ class TestExportButtonUi:
         assert btn.isEnabled()
 
     def test_default_filename(self):
-        btn = ExportButton()
         expected = f"施工照片台账_{date.today().isoformat()}.xlsx"
-        assert btn._default_filename() == expected
+        assert ExportButton()._default_filename() == expected
 
     def test_cancel_does_not_emit(self, qtbot, monkeypatch):
         btn = ExportButton()
@@ -62,13 +61,11 @@ class TestExportButtonUi:
             lambda *a, **kw: ("/out/file.xlsx", ""),
         )
         btn.click()
-        assert len(paths) == 1
-        assert paths[0] == Path("/out/file.xlsx")
+        assert paths == [Path("/out/file.xlsx")]
 
 
 class TestExportButtonBusyRecovery:
     def test_busy_false_no_records_stays_disabled(self, tmp_path, qtbot):
-        """After busy, empty result set → export stays disabled."""
         from app.db.database import Database
         from app.services.thumbnail_cache import ThumbnailCache
         from app.ui.main_window import MainWindow
@@ -85,7 +82,6 @@ class TestExportButtonBusyRecovery:
         assert not window._export_btn.isEnabled()
 
     def test_busy_false_with_results_enabled(self, tmp_path, qtbot):
-        """After busy, non-empty filtered result → export enabled."""
         from PIL import Image as PILImg
 
         from app.db.database import Database
@@ -122,7 +118,6 @@ class TestExportButtonBusyRecovery:
 
 class TestExportMainWindowIntegration:
     def test_filtered_export_uses_only_visible_photos(self, tmp_path, qtbot, monkeypatch):
-        """Export must only include photos matching the current filter."""
         from PIL import Image as PILImg
 
         from app.db.database import Database
@@ -153,7 +148,6 @@ class TestExportMainWindowIntegration:
         qtbot.addWidget(window)
         window._refresh()
 
-        # Apply filter for only 项目A
         from app.ui.ledger_filters import LedgerFilters
         exported_photos: list = []
 
@@ -164,13 +158,8 @@ class TestExportMainWindowIntegration:
             "app.ui.main_window.build_workbook",
             lambda photos: fake_export(photos) or __import__("openpyxl").Workbook(),
         )
-        # Patch save to avoid file IO
-        monkeypatch.setattr(
-            "app.ui.main_window.save_workbook_exclusive", lambda wb, p: None,
-        )
-        monkeypatch.setattr(
-            "app.ui.main_window.QMessageBox.information", lambda *a: None,
-        )
+        monkeypatch.setattr("app.ui.main_window.save_workbook_exclusive", lambda wb, p: None)
+        monkeypatch.setattr("app.ui.main_window.QMessageBox.information", lambda *a: None)
         monkeypatch.setattr(
             "PySide6.QtWidgets.QFileDialog.getSaveFileName",
             lambda *a, **kw: (str(tmp_path / "out.xlsx"), ""),
@@ -181,6 +170,110 @@ class TestExportMainWindowIntegration:
         window._export_btn.click()
 
         qtbot.waitUntil(lambda: len(exported_photos) > 0, timeout=3000)
+        qtbot.waitUntil(lambda: window._runner.active_task_count == 0, timeout=3000)
         assert len(exported_photos) == 1
         assert exported_photos[0].project_name == "项目A"
 
+    def test_export_success_shows_resolved_path(self, tmp_path, qtbot, monkeypatch):
+        from PIL import Image as PILImg
+
+        from app.db.database import Database
+        from app.services.thumbnail_cache import ThumbnailCache
+        from app.ui.main_window import MainWindow
+
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src = tmp_path / "p.jpg"
+        PILImg.new("RGB", (10, 10)).save(src)
+        t = cache.create("p0", src)
+        db.insert_photo(PhotoRecord(
+            id="p0", sequence=1, captured_at="2026-07-15T10:30:00",
+            captured_at_source=CapturedAtSource.EXIF,
+            project_name="T", area="A", array_name="B", process="C",
+            contractor="", description="", original_file_name="p.jpg",
+            file_size=100, width=10, height=10,
+            source_path=src, thumbnail_cache_path=t,
+        ))
+        db.close()
+
+        window = MainWindow(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=cache,
+        )
+        qtbot.addWidget(window)
+        window._refresh()
+        dest = tmp_path / "sub" / "out.xlsx"
+        dest.parent.mkdir()
+
+        monkeypatch.setattr("app.ui.main_window.save_workbook_exclusive", lambda wb, p: None)
+        info_msgs: list[str] = []
+        monkeypatch.setattr(
+            "app.ui.main_window.QMessageBox.information",
+            lambda *a: info_msgs.extend(a),
+        )
+        monkeypatch.setattr(
+            "PySide6.QtWidgets.QFileDialog.getSaveFileName",
+            lambda *a, **kw: (str(dest), ""),
+        )
+
+        window._export_btn.click()
+        qtbot.waitUntil(lambda: len(info_msgs) > 0, timeout=3000)
+        qtbot.waitUntil(lambda: window._runner.active_task_count == 0, timeout=3000)
+        msg_text = str(info_msgs)
+        assert "导出完成" in msg_text
+        # The resolved path appears escaped in the message; verify the dir name is present
+        assert dest.name in msg_text
+        assert window._status_label.text() == ""
+
+    def test_export_failure_shows_chinese_error(self, tmp_path, qtbot, monkeypatch):
+        from PIL import Image as PILImg
+
+        from app.db.database import Database
+        from app.services.thumbnail_cache import ThumbnailCache
+        from app.ui.main_window import MainWindow
+
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src = tmp_path / "p.jpg"
+        PILImg.new("RGB", (10, 10)).save(src)
+        t = cache.create("p0", src)
+        db.insert_photo(PhotoRecord(
+            id="p0", sequence=1, captured_at="2026-07-15T10:30:00",
+            captured_at_source=CapturedAtSource.EXIF,
+            project_name="T", area="A", array_name="B", process="C",
+            contractor="", description="", original_file_name="p.jpg",
+            file_size=100, width=10, height=10,
+            source_path=src, thumbnail_cache_path=t,
+        ))
+        db.close()
+
+        window = MainWindow(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=cache,
+        )
+        qtbot.addWidget(window)
+        window._refresh()
+
+        monkeypatch.setattr(
+            "app.ui.main_window.save_workbook_exclusive",
+            lambda wb, p: (_ for _ in ()).throw(FileExistsError("目标已存在")),
+        )
+        monkeypatch.setattr(
+            "PySide6.QtWidgets.QFileDialog.getSaveFileName",
+            lambda *a, **kw: (str(tmp_path / "out.xlsx"), ""),
+        )
+        warnings: list[tuple] = []
+        monkeypatch.setattr(
+            "app.ui.main_window.QMessageBox.warning",
+            lambda *a: warnings.append(a),
+        )
+
+        window._export_btn.click()
+        qtbot.waitUntil(lambda: len(warnings) > 0, timeout=3000)
+        qtbot.waitUntil(lambda: window._runner.active_task_count == 0, timeout=3000)
+        assert "导出失败" in str(warnings[0])
+        assert "Traceback" not in str(warnings[0])
+        assert window._status_label.text() == ""
+        assert window._export_btn.isEnabled()

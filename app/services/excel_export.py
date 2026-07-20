@@ -24,6 +24,11 @@ HEADERS = (
     "备注",
 )
 
+_COLUMN_WIDTHS = {
+    "A": 8, "B": 14, "C": 20, "D": 14, "E": 12, "F": 14,
+    "G": 16, "H": 20, "I": 24, "J": 24, "K": 40, "L": 20,
+}
+
 
 def photo_to_row(photo: PhotoRecord) -> tuple:
     photo_path = (
@@ -41,9 +46,7 @@ def photo_to_row(photo: PhotoRecord) -> tuple:
 
 
 def apply_column_widths(sheet) -> None:
-    _w = [8, 14, 20, 14, 12, 14, 16, 20, 24, 24, 40, 20]
-    _W = {c: w for c, w in zip("ABCDEFGHIJKL", _w, strict=True)}
-    for col_letter, width in _W.items():
+    for col_letter, width in _COLUMN_WIDTHS.items():
         sheet.column_dimensions[col_letter].width = width
 
 
@@ -84,15 +87,29 @@ def save_workbook_exclusive(workbook: Workbook, destination: Path) -> None:
             raise
         except OSError:
             # Fallback: exclusive create + buffered copy
-            fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            try:
-                with os.fdopen(fd, "wb") as target, open(tmp_path, "rb") as source:
-                    shutil.copyfileobj(source, target)
-            except Exception:
-                # Clean up incomplete destination
-                with contextlib.suppress(OSError):
-                    dest.unlink(missing_ok=True)
-                raise
+            _fallback_copy(tmp_path, dest)
     finally:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
+
+
+def _fallback_copy(tmp_path: Path, dest: Path) -> None:
+    """Exclusive-create *dest* and copy *tmp_path* into it.
+    On any failure the incomplete *dest* is removed.  Does NOT touch
+    pre-existing files — only the file created by this O_EXCL call.
+    """
+    fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    fd_consumed = False
+    try:
+        target = os.fdopen(fd, "wb")
+        fd_consumed = True  # target now owns fd
+        with target, open(tmp_path, "rb") as source:
+            shutil.copyfileobj(source, target)
+    except Exception:
+        # Only clean up the destination WE created via O_EXCL
+        if not fd_consumed:
+            # fdopen failed — fd is still ours, close it
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            dest.unlink(missing_ok=True)
+        raise

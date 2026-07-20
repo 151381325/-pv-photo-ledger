@@ -447,17 +447,18 @@ class MainWindow(QMainWindow):
         if not filtered:
             return
 
+        destination = path.resolve()
         self._set_busy(True)
 
         def _task() -> None:
             wb = build_workbook(filtered)
-            save_workbook_exclusive(wb, path)
+            save_workbook_exclusive(wb, destination)
 
         def _on_done(_: object) -> None:
             try:
                 QMessageBox.information(
                     self, "导出完成",
-                    f"施工照片台账已导出到:\n{path}",
+                    f"施工照片台账已导出到:\n{destination}",
                 )
             finally:
                 self._set_busy(False)

@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -45,8 +46,7 @@ class TestBuildWorkbook:
 
     def test_headers_exact_match(self):
         wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
-        sheet = wb.active
-        actual = tuple(cell.value for cell in sheet[1])
+        actual = tuple(cell.value for cell in wb.active[1])
         assert actual == _EXPECTED_HEADERS
         assert HEADERS == _EXPECTED_HEADERS
 
@@ -55,37 +55,33 @@ class TestBuildWorkbook:
         p2 = _make_photo("p2", "2026-07-15T10:00:00", 1)
         p3 = _make_photo("p3", "2026-07-15T10:00:00", 3)
         wb = build_workbook((p1, p2, p3))
-        sheet = wb.active
-        assert sheet.cell(2, 1).value == 1
-        assert sheet.cell(3, 1).value == 3
-        assert sheet.cell(4, 1).value == 2
-
-    def test_date_format(self):
-        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
-        assert wb.active.cell(2, 2).value == "2026-07-15"
-
-    def test_archived_path_priority(self):
-        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1,
-            source_path="/src/a.jpg", archived_path=Path("/arc/a.jpg")),))
-        assert Path(wb.active.cell(2, 11).value) == Path("/arc/a.jpg")
-
-    def test_freeze_and_filter(self):
-        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
-        assert wb.active.freeze_panes == "A2"
-        assert wb.active.auto_filter.ref == "A1:L1"
+        assert wb.active.cell(2, 1).value == 1
+        assert wb.active.cell(3, 1).value == 3
+        assert wb.active.cell(4, 1).value == 2
 
 
 class TestSaveWorkbookExclusive:
-    def test_saves_and_reopens(self, tmp_path: Path):
-        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
-        dest = tmp_path / "ok.xlsx"
+    def _save_and_reopen(self, tmp_path: Path, photos):
+        wb = build_workbook(photos)
+        dest = tmp_path / "out.xlsx"
         save_workbook_exclusive(wb, dest)
-        wb2 = openpyxl.load_workbook(dest)
+        return openpyxl.load_workbook(dest)
+
+    def test_roundtrip_all_fields(self, tmp_path: Path):
+        p1 = _make_photo("p1", "2026-07-15T10:30:00", 1, project_name="P1")
+        p2 = _make_photo("p2", "2026-07-16T09:00:00", 2, project_name="P2",
+                          archived_path=Path("/arc/p2.jpg"))
+        wb2 = self._save_and_reopen(tmp_path, (p2, p1))  # p1 sorts first
         s = wb2.active
         assert s.title == "施工照片台账"
-        assert s.freeze_panes == "A2"
         assert tuple(cell.value for cell in s[1]) == _EXPECTED_HEADERS
+        assert s.cell(2, 1).value == 1  # p1
         assert s.cell(2, 2).value == "2026-07-15"
+        assert s.cell(2, 3).value == "P1"
+        assert s.freeze_panes == "A2"
+        assert s.auto_filter.ref == "A1:L1"
+        # p2 has archived_path → cell K3 = "/arc/p2.jpg"
+        assert Path(s.cell(3, 11).value) == Path("/arc/p2.jpg")
 
     def test_file_exists_raises(self, tmp_path: Path):
         dest = tmp_path / "e.xlsx"
@@ -97,12 +93,10 @@ class TestSaveWorkbookExclusive:
 
     def test_no_temp_left_behind(self, tmp_path: Path):
         wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
-        dest = tmp_path / "ok.xlsx"
-        save_workbook_exclusive(wb, dest)
+        save_workbook_exclusive(wb, tmp_path / "ok.xlsx")
         assert {p.name for p in tmp_path.iterdir()} == {"ok.xlsx"}
 
     def test_fallback_on_link_failure(self, tmp_path: Path, monkeypatch):
-        """os.link raises EXDEV → fallback path produces valid workbook."""
         import app.services.excel_export as mod
 
         def fail_link(src, dst):
@@ -114,70 +108,91 @@ class TestSaveWorkbookExclusive:
         wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
         dest = tmp_path / "out.xlsx"
         save_workbook_exclusive(wb, dest)
-        wb2 = openpyxl.load_workbook(dest)
-        assert wb2.active.title == "施工照片台账"
+        assert openpyxl.load_workbook(dest).active.title == "施工照片台账"
 
-    def test_fallback_copy_fails_cleans_dest(self, tmp_path: Path, monkeypatch):
-        """Fallback copyfileobj fails mid-write → destination cleaned, temp removed."""
+    def test_fdopen_failure_closes_fd_cleans_dest(self, tmp_path: Path, monkeypatch):
+        """os.fdopen raises → fd closed, dest removed, temp cleaned."""
+        import app.services.excel_export as mod
+        monkeypatch.setattr(mod.os, "link", lambda s, d: (_ for _ in ()).throw(OSError(18, "")))
+
+        saved_fd: list[int] = []
+
+        def fail_fdopen(fd, *a):
+            saved_fd.append(fd)
+            raise OSError("simulated fdopen failure")
+
+        monkeypatch.setattr(mod.os, "fdopen", fail_fdopen)
+        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
+        dest = tmp_path / "out.xlsx"
+        with pytest.raises(OSError, match="fdopen"):
+            save_workbook_exclusive(wb, dest)
+        assert not dest.exists()
+        # fd must be closed
+        assert len(saved_fd) == 1
+        with pytest.raises(OSError):
+            os.fstat(saved_fd[0])
+        # No temp files
+        assert len(list(tmp_path.glob("*.xlsx"))) == 0
+
+    def test_copyfileobj_partial_write_cleans_dest(self, tmp_path: Path, monkeypatch):
+        """copyfileobj partially writes then fails → dest removed, pre-existing safe."""
         import app.services.excel_export as mod
         monkeypatch.setattr(mod.os, "link", lambda s, d: (_ for _ in ()).throw(OSError(18, "")))
 
         def fail_copy(src, dst, *a, **kw):
             dst.write(b"partial")
-            raise OSError("simulated write error")
+            raise OSError("simulated copy error")
 
         monkeypatch.setattr(mod.shutil, "copyfileobj", fail_copy)
-        pre_existing = tmp_path / "unrelated.txt"
-        pre_existing.write_text("safe")
-
+        pre = tmp_path / "safe.txt"
+        pre.write_text("ok")
         wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
         dest = tmp_path / "out.xlsx"
-        with pytest.raises(OSError, match="simulated write error"):
+        with pytest.raises(OSError, match="simulated copy error"):
             save_workbook_exclusive(wb, dest)
-        assert not dest.exists(), "destination must not exist after failed fallback"
-        assert pre_existing.read_text() == "safe"
+        assert not dest.exists()
+        assert pre.read_text() == "ok"
 
     def test_workbook_save_fails_temp_cleaned(self, tmp_path: Path, monkeypatch):
-        """workbook.save raises → temp removed, dest not created."""
         dest = tmp_path / "out.xlsx"
         wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
-
-        monkeypatch.setattr(wb, "save", lambda p: (_ for _ in ()).throw(OSError("save fail")))
-        with pytest.raises(OSError, match="save fail"):
+        monkeypatch.setattr(wb, "save", lambda p: (_ for _ in ()).throw(OSError("fail")))
+        with pytest.raises(OSError, match="fail"):
             save_workbook_exclusive(wb, dest)
         assert not dest.exists()
         assert len(list(tmp_path.iterdir())) == 0
 
-    def test_race_competitor_file_preserved(self, tmp_path: Path, monkeypatch):
-        """os.link gets FileExistsError → raised, temp cleaned."""
+    def test_race_competitor_preserved(self, tmp_path: Path, monkeypatch):
+        """os.link races: competitor writes dest, then raises FileExistsError."""
         import app.services.excel_export as mod
-
-        # Bypass the early existence check so we can exercise os.link → FileExistsError
-        monkeypatch.setattr(Path, "exists", lambda self: False)
-        monkeypatch.setattr(mod.os, "link",
-            lambda s, d: (_ for _ in ()).throw(FileExistsError("race")))
-
-        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
         dest = tmp_path / "race.xlsx"
-        with pytest.raises(FileExistsError):
+
+        def racing_link(src, dst):
+            Path(str(dst)).write_bytes(b"competitor data")
+            raise FileExistsError("race detected")
+
+        monkeypatch.setattr(mod.os, "link", racing_link)
+        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
+        with pytest.raises(FileExistsError, match="race"):
             save_workbook_exclusive(wb, dest)
-        assert not dest.exists()
+        assert dest.read_bytes() == b"competitor data"
+        assert len(list(tmp_path.glob("*.xlsx"))) == 1  # only competitor
 
     def test_temp_in_same_dir_as_dest(self, tmp_path: Path, monkeypatch):
-        """Temp file must be created in destination.parent."""
         import app.services.excel_export as mod
         temp_paths: list[Path] = []
         orig_ntf = tempfile.NamedTemporaryFile
 
-        def tracking_ntf(**kw):
+        def tracking(**kw):
             t = orig_ntf(**kw)
             temp_paths.append(Path(t.name))
             return t
 
-        monkeypatch.setattr(mod.tempfile, "NamedTemporaryFile", tracking_ntf)
-        wb = build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),))
+        monkeypatch.setattr(mod.tempfile, "NamedTemporaryFile", tracking)
         sub = tmp_path / "sub"
-        dest = sub / "out.xlsx"
-        save_workbook_exclusive(wb, dest)
+        save_workbook_exclusive(
+            build_workbook((_make_photo("p1", "2026-07-15T10:30:00", 1),)),
+            sub / "out.xlsx",
+        )
         assert len(temp_paths) == 1
         assert temp_paths[0].parent == sub
