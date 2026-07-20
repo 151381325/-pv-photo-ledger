@@ -403,13 +403,14 @@ class MainWindow(QMainWindow):
                 if result.failed:
                     lines = []
                     for item in result.failed:
-                        dest = str(item.destination) if item.destination != Path() else ""
-                        hint = (
-                            " (文件已保留但未登记，需要人工处理或重试)"
-                            if dest else ""
-                        )
-                        lines.append(f"{item.photo_id}: {item.reason}{hint}")
-                    msgs.append("\n失败详情:\n" + "\n".join(lines))
+                        parts = [f"{item.photo_id}: {item.reason}"]
+                        if item.destination != Path():
+                            parts.append(f"  目标: {item.destination}")
+                            parts.append("  文件已保留但未登记，需要人工处理或重试")
+                        lines.append("\n".join(parts))
+                    msgs.append("\n失败详情:\n" + "\n\n".join(lines))
+                if result.warnings:
+                    msgs.append("\n警告:\n" + "\n".join(result.warnings))
                 if msgs:
                     QMessageBox.information(
                         self, "归档完成", "\n".join(msgs),

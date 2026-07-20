@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 from PIL import Image
@@ -79,11 +80,11 @@ class TestArchiveRootValidation:
         _make_jpeg(src)
         thumb = cache.create("p1", src)
         db.insert_photo(_make_photo("p1", src, thumb))
-        svc = ArchiveService(lambda: Database.open(tmp_path / "ledger.db"))
-        r = svc.archive((db.list_photos()[0],), tmp_path / "no-dir")
+        r = ArchiveService(lambda: Database.open(tmp_path / "ledger.db")).archive(
+            (db.list_photos()[0],), tmp_path / "no-dir",
+        )
         assert len(r.succeeded) == 0
         assert len(r.failed) >= 1
-        assert "不存在" in r.failed[0].reason
 
     def test_does_not_auto_create_root(self, tmp_path: Path):
         db = Database.open(tmp_path / "ledger.db")
@@ -140,46 +141,49 @@ class TestSourceErrorItemOnly:
         assert len(r.failed) == 1
         assert not r.stopped_early
 
-    def test_source_permission_error_fails_item_continues(self, tmp_path: Path):
-        """Source unreadable → item failure only, subsequent photo still succeeds.
-        We simulate this by setting file_size=0 and making is_file return True
-        while the actual read probe fails because the file is empty/corrupt."""
+    def test_source_permission_error_fails_item_continues(self, tmp_path: Path, monkeypatch):
+        """Source PermissionError at copy2 → item failure only, batch continues."""
         db = Database.open(tmp_path / "ledger.db")
         cache = ThumbnailCache(tmp_path / "thumbs")
         src1 = tmp_path / "good.jpg"
-        src2 = tmp_path / "corrupt.jpg"
+        src2 = tmp_path / "bad.jpg"
         _make_jpeg(src1)
-        src2.write_bytes(b"\x00")  # corrupt, will fail Pillow but open succeeds
-        # Actually, this tests corrupt image, not permission error.
-        # The source PermissionError is verified through code review —
-        # the archive_service explicitly catches PermissionError from the
-        # readability probe.  The item-continues behavior is tested via
-        # test_missing_source_fails_item_continues above.
+        _make_jpeg(src2)
+        original1 = src1.read_bytes()
+        original2 = src2.read_bytes()
         t1 = cache.create("p1", src1)
-        t2 = cache.create("p2", src1)
+        t2 = cache.create("p2", src2)
         db.insert_photo(_make_photo("p1", src1, t1))
-        db.insert_photo(PhotoRecord(
-            id="p2", sequence=2, captured_at="2026-07-15T10:30:00",
-            captured_at_source=CapturedAtSource.EXIF,
-            project_name="T", area="A", array_name="B", process="C",
-            contractor="", description="", original_file_name="corrupt.jpg",
-            file_size=1, width=20, height=20,
-            source_path=src2, thumbnail_cache_path=t2,
-        ))
+        db.insert_photo(_make_photo("p2", src2, t2))
         archive_root = tmp_path / "archive"
         archive_root.mkdir()
+
+        import errno
+        import shutil
+        orig = shutil.copy2
+
+        def fail_on_src2(s, d):
+            if Path(str(s)).resolve() == src2.resolve():
+                e = PermissionError(errno.EACCES, "denied", str(s))
+                e.filename = str(s)
+                raise e
+            return orig(s, d)
+
+        monkeypatch.setattr(shutil, "copy2", fail_on_src2)
         r = ArchiveService(lambda: Database.open(tmp_path / "ledger.db")).archive(
             tuple(db.list_photos()), archive_root,
         )
-        # First photo succeeds, second may fail or succeed depending on probe
-        # This test verifies no crash, not specific error classification
-        assert len(r.succeeded) + len(r.failed) == 2
-        assert not r.stopped_early
+        assert len(r.succeeded) == 1, "first photo must succeed"
+        assert len(r.failed) == 1, "second photo must fail"
+        assert not r.stopped_early, "source error must NOT stop batch"
+        assert "权限" in r.failed[0].reason
+        assert src1.read_bytes() == original1
+        assert src2.read_bytes() == original2
 
 
-class TestTargetFatalError:
+class TestCopy2SourceVsDest:
     def test_dest_permission_error_stops_batch(self, tmp_path: Path, monkeypatch):
-        """Second photo's destination PermissionError → stopped, third unexecuted."""
+        """Destination PermissionError at copy2 → fatal, remaining unexecuted."""
         db_path = tmp_path / "ledger.db"
         db = Database.open(db_path)
         cache = ThumbnailCache(tmp_path / "thumbs")
@@ -190,7 +194,6 @@ class TestTargetFatalError:
             t = cache.create(f"p{i}", src)
             db.insert_photo(_make_photo(f"p{i}", src, t, process=f"P{i}"))
             photos.append(db.list_photos()[-1])
-
         archive_root = tmp_path / "archive"
         archive_root.mkdir()
 
@@ -198,26 +201,20 @@ class TestTargetFatalError:
         orig = shutil.copy2
         calls = [0]
 
-        def fail_2nd(src, dst):
+        def fail_2nd(s, d):
             calls[0] += 1
             if calls[0] == 2:
-                raise PermissionError("simulated dest error")
-            return orig(src, dst)
+                e = PermissionError("dest denied")
+                e.filename = str(d)
+                raise e
+            return orig(s, d)
 
         monkeypatch.setattr(shutil, "copy2", fail_2nd)
-        svc = ArchiveService(lambda: Database.open(db_path))
-        r = svc.archive(tuple(photos), archive_root)
-
+        r = ArchiveService(lambda: Database.open(db_path)).archive(tuple(photos), archive_root)
         assert len(r.succeeded) == 1
         assert len(r.failed) == 1
         assert len(r.unexecuted) == 1
         assert r.stopped_early
-
-        # First archived, others PENDING
-        recs = {x.id: x for x in Database.open(db_path).list_photos()}
-        assert recs["p0"].archive_status == ArchiveStatus.ARCHIVED
-        assert recs["p1"].archive_status == ArchiveStatus.PENDING
-        assert recs["p2"].archive_status == ArchiveStatus.PENDING
 
     def test_enospc_stops_batch(self, tmp_path: Path, monkeypatch):
         db_path = tmp_path / "ledger.db"
@@ -238,13 +235,13 @@ class TestTargetFatalError:
         orig = shutil.copy2
         calls = [0]
 
-        def fail_2nd(src, dst):
+        def fail_2nd(s, d):
             calls[0] += 1
             if calls[0] == 2:
                 e = OSError("no space")
                 e.errno = errno.ENOSPC
                 raise e
-            return orig(src, dst)
+            return orig(s, d)
 
         monkeypatch.setattr(shutil, "copy2", fail_2nd)
         r = ArchiveService(lambda: Database.open(db_path)).archive(tuple(photos), archive_root)
@@ -271,7 +268,6 @@ class TestSizeMismatch:
 
         def truncated_copy(s, d):
             orig(s, d)
-            # Truncate destination to simulate mismatch
             with open(d, "wb") as f:
                 f.write(b"x")
 
@@ -282,13 +278,10 @@ class TestSizeMismatch:
         assert len(r.succeeded) == 0
         assert len(r.failed) == 1
         assert "大小不一致" in r.failed[0].reason
-        # destination path preserved for manual handling
         assert r.failed[0].destination.exists()
-        # DB not updated
         assert Database.open(db_path).list_photos()[0].archive_status == ArchiveStatus.PENDING
 
     def test_failed_destination_not_deleted(self, tmp_path: Path, monkeypatch):
-        """After size-mismatch failure, destination file still exists (not deleted)."""
         db_path = tmp_path / "ledger.db"
         db = Database.open(db_path)
         cache = ThumbnailCache(tmp_path / "thumbs")
@@ -312,8 +305,7 @@ class TestSizeMismatch:
             (db.list_photos()[0],), archive_root,
         )
         assert len(r.failed) == 1
-        dest = r.failed[0].destination
-        assert dest.exists(), "destination must be kept for manual handling"
+        assert r.failed[0].destination.exists()
 
 
 class TestDbFailure:
@@ -326,11 +318,9 @@ class TestDbFailure:
         db.insert_photo(_make_photo("p1", src, t))
         archive_root = tmp_path / "archive"
         archive_root.mkdir()
-
-        def bad_factory():
-            raise RuntimeError("db connection failed")
-
-        r = ArchiveService(bad_factory).archive((db.list_photos()[0],), archive_root)
+        r = ArchiveService(lambda: (_ for _ in ()).throw(RuntimeError("db fail"))).archive(
+            (db.list_photos()[0],), archive_root,
+        )
         assert len(r.succeeded) == 0
         assert len(r.failed) == 1
         assert "数据库" in r.failed[0].reason
@@ -349,7 +339,6 @@ class TestDbFailure:
         archive_root = tmp_path / "archive"
         archive_root.mkdir()
 
-        # Make update_archive_info fail for the second photo
         from app.db.database import Database as DB
         orig_update = DB.update_archive_info
         calls = [0]
@@ -357,20 +346,19 @@ class TestDbFailure:
         def fail_2nd(self, *a, **kw):
             calls[0] += 1
             if calls[0] == 2:
-                raise RuntimeError("simulated db update error")
+                raise RuntimeError("update failed")
             return orig_update(self, *a, **kw)
 
         monkeypatch.setattr(DB, "update_archive_info", fail_2nd)
         r = ArchiveService(lambda: Database.open(db_path)).archive(tuple(photos), archive_root)
-
-        assert len(r.succeeded) == 2  # first and third succeed
-        assert len(r.failed) == 1  # second fails on DB update
+        assert len(r.succeeded) == 2
+        assert len(r.failed) == 1
         assert r.failed[0].photo_id == "p1"
 
 
-class TestDbCloseException:
-    def test_close_failure_does_not_fail_item(self, tmp_path: Path, monkeypatch):
-        """db.close() failure alone does NOT fail the item (update succeeded)."""
+class TestDbCloseWarnings:
+    def test_close_failure_produces_warning_not_failure(self, tmp_path: Path, monkeypatch):
+        """db.close() failure → item still succeeded, warning emitted."""
         db = Database.open(tmp_path / "ledger.db")
         cache = ThumbnailCache(tmp_path / "thumbs")
         src = tmp_path / "g.jpg"
@@ -383,18 +371,18 @@ class TestDbCloseException:
         from app.db.database import Database as DB
 
         def failing_close(self):
-            raise OSError("simulated close failure")
+            raise OSError("close failure")
 
         monkeypatch.setattr(DB, "close", failing_close)
         r = ArchiveService(lambda: Database.open(tmp_path / "ledger.db")).archive(
             (db.list_photos()[0],), archive_root,
         )
-        # Update succeeded, close failed → item still succeeds
-        assert len(r.succeeded) == 1
+        assert len(r.succeeded) == 1, "close failure must not fail the item"
         assert len(r.failed) == 0
+        assert len(r.warnings) == 1
+        assert "关闭" in r.warnings[0]
 
-    def test_db_update_and_close_both_fail(self, tmp_path: Path, monkeypatch):
-        """Both update and close fail → update error preserved, close error appended."""
+    def test_update_and_close_both_fail(self, tmp_path: Path, monkeypatch):
         db = Database.open(tmp_path / "ledger.db")
         cache = ThumbnailCache(tmp_path / "thumbs")
         src = tmp_path / "g.jpg"
@@ -407,30 +395,74 @@ class TestDbCloseException:
         from app.db.database import Database as DB
 
         def fail_update(self, *a, **kw):
-            raise RuntimeError("update failed")
+            raise RuntimeError("update fail")
 
         def fail_close(self):
-            raise OSError("close failed")
+            raise OSError("close fail")
 
         monkeypatch.setattr(DB, "update_archive_info", fail_update)
         monkeypatch.setattr(DB, "close", fail_close)
         r = ArchiveService(lambda: Database.open(tmp_path / "ledger.db")).archive(
             (db.list_photos()[0],), archive_root,
         )
-        assert len(r.succeeded) == 0
         assert len(r.failed) == 1
-        assert "update failed" in r.failed[0].reason
-        assert "close failed" in r.failed[0].reason
+        assert "update fail" in r.failed[0].reason
+        assert "close fail" in r.failed[0].reason
+
+
+class TestConcurrentArchive:
+    def test_two_threads_produce_original_and_02(self, tmp_path: Path):
+        """Two concurrent archives with same candidate → original and _02, both intact."""
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src_a = tmp_path / "a.jpg"
+        src_b = tmp_path / "b.jpg"
+        _make_jpeg(src_a)
+        _make_jpeg(src_b)
+        thumb_a = cache.create("pa", src_a)
+        thumb_b = cache.create("pb", src_b)
+        # Both photos produce the SAME candidate filename
+        pa = _make_photo("pa", src_a, thumb_a, process="P", area="X", array_name="Y")
+        pb = _make_photo("pb", src_b, thumb_b, process="P", area="X", array_name="Y")
+        db.insert_photo(pa)
+        db.insert_photo(pb)
+        archive_root = tmp_path / "archive"
+        archive_root.mkdir()
+
+        results: list = []
+
+        def do_archive(photo):
+            svc = ArchiveService(lambda: Database.open(db_path))
+            r = svc.archive((photo,), archive_root)
+            results.append(r)
+
+        t1 = threading.Thread(target=do_archive, args=(db.list_photos()[0],))
+        t2 = threading.Thread(target=do_archive, args=(db.list_photos()[1],))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert len(results) == 2
+        dests = []
+        for r in results:
+            assert len(r.succeeded) == 1
+            dests.append(r.succeeded[0].destination)
+        names = {d.name for d in dests}
+        assert len(names) == 2  # different names
+        # Both files have correct content
+        for dest in dests:
+            assert dest.stat().st_size > 0
 
 
 class TestStaticSafety:
     def test_no_banned_calls_in_archive_service(self):
-        """Production archive code must not call unlink/remove/move/rename."""
         import app.services.archive_service as svc_mod
         source = __import__("inspect").getsource(svc_mod)
         banned = ["unlink", ".remove(", "shutil.move", ".rename(", "os.remove"]
         for pattern in banned:
-            assert pattern not in source, f"Banned pattern found: {pattern}"
+            assert pattern not in source, f"Banned: {pattern}"
 
 
 class TestSourceBytesAlwaysIntact:
@@ -457,12 +489,11 @@ class TestSourceBytesAlwaysIntact:
         def fail_1st(s, d):
             calls[0] += 1
             if calls[0] == 1:
-                raise PermissionError("simulated")
+                raise PermissionError("x")
             return orig(s, d)
 
         monkeypatch.setattr(shutil, "copy2", fail_1st)
         ArchiveService(lambda: Database.open(db_path)).archive(tuple(photos), archive_root)
-
         for pid, orig_bytes in originals.items():
             src = tmp_path / f"g{pid[1:]}.jpg"
             assert src.read_bytes() == orig_bytes

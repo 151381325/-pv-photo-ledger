@@ -24,17 +24,11 @@ def sanitize_segment(value: str, fallback: str, max_length: int = 60) -> str:
     cleaned = _CONTROL_CHARS.sub("-", cleaned)
     cleaned = _MULTIPLE_DASHES.sub("-", cleaned).rstrip(" .")
     cleaned = cleaned or fallback
-
-    stem = cleaned
-    suffix = ""
     dot_idx = cleaned.find(".")
-    if dot_idx > 0:
-        stem = cleaned[:dot_idx]
-        suffix = cleaned[dot_idx:]
-
+    stem = cleaned[:dot_idx] if dot_idx > 0 else cleaned
+    suffix = cleaned[dot_idx:] if dot_idx > 0 else ""
     if _reserved_stem(stem):
         stem = f"{stem}-文件"
-
     cleaned = stem + suffix
     return cleaned[:max_length].rstrip(" .") or fallback
 
@@ -46,10 +40,8 @@ def build_relative_path(photo: PhotoRecord) -> Path:
     array = sanitize_segment(photo.array_name, "未命名方阵")
     process = sanitize_segment(photo.process, "未命名工序")
     category = f"{area}-{array}-{process}"
-
     seq = f"{photo.sequence:04d}"
     ext = Path(photo.original_file_name).suffix
-
     filename = f"{date_str}_{area}_{array}_{process}_{seq}{ext}"
     return Path(project) / date_str / category / filename
 
@@ -68,20 +60,40 @@ def next_available_path(candidate: Path) -> Path:
         counter += 1
 
 
-def atomic_claim_path(candidate: Path) -> tuple[Path, int]:
-    """Atomically claim a free path with O_EXCL.  Returns (path, fd).
-    The caller owns the fd until it's closed — the claim is held open
-    until copy2 + verify + DB update completes.  Do NOT close early."""
-    parent = candidate.parent
-    parent.mkdir(parents=True, exist_ok=True)
+class Claim:
+    """Context manager holding an O_EXCL claim open until copy+verify+DB complete."""
 
-    stem = candidate.stem
-    suffix = candidate.suffix
-    counter = 1
-    while True:
-        target = candidate if counter == 1 else parent / f"{stem}_{counter:02d}{suffix}"
-        try:
-            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            return target, fd
-        except FileExistsError:
-            counter += 1
+    def __init__(self, candidate: Path) -> None:
+        self._candidate = candidate
+        self.path: Path | None = None
+        self._fd: int = -1
+
+    def __enter__(self) -> "Claim":
+        parent = self._candidate.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        stem = self._candidate.stem
+        suffix = self._candidate.suffix
+        counter = 1
+        while True:
+            target = (
+                self._candidate
+                if counter == 1
+                else parent / f"{stem}_{counter:02d}{suffix}"
+            )
+            try:
+                self._fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                self.path = target
+                return self
+            except FileExistsError:
+                counter += 1
+
+    def __exit__(self, *args: object) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+
+def atomic_claim_path(candidate: Path) -> tuple[Path, int]:
+    """Legacy wrapper — prefer Claim() context manager."""
+    claim = Claim(candidate).__enter__()
+    return claim.path, claim._fd  # type: ignore[return-value]
