@@ -48,6 +48,9 @@ _FIELDS = (
 )
 
 
+_STATUS_MIGRATION = {"pending": "待归档", "archived": "已归档", "missing": "缺失", "failed": "失败"}
+
+
 def _row_to_photo(row: sqlite3.Row) -> PhotoRecord:
     return PhotoRecord(
         id=row["id"],
@@ -69,7 +72,9 @@ def _row_to_photo(row: sqlite3.Row) -> PhotoRecord:
         new_file_name=row["new_file_name"],
         archived_path=Path(row["archived_path"]) if row["archived_path"] else None,
         notes=row["notes"],
-        archive_status=ArchiveStatus(row["archive_status"]),
+        archive_status=ArchiveStatus(
+            _STATUS_MIGRATION.get(row["archive_status"], row["archive_status"])
+        ),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -115,6 +120,12 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(_SCHEMA)
+        # Migrate old English status values to Chinese
+        for old, new in _STATUS_MIGRATION.items():
+            conn.execute(
+                "UPDATE photos SET archive_status = ? WHERE archive_status = ?",
+                (new, old),
+            )
         conn.commit()
         return cls(conn)
 
