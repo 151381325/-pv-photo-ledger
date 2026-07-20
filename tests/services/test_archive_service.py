@@ -562,11 +562,17 @@ class TestClaimCloseFailureInService:
             assert len(r.failed) == 1, "must have exactly 1 failed"
             assert len(r.succeeded) == 0
             assert len(r.unexecuted) == 0
+            # Claim close error must be in either failed.reason or batch warnings
+            close_in_reason = "关闭" in r.failed[0].reason
+            close_in_warnings = any("关闭" in w for w in r.warnings)
+            assert close_in_reason or close_in_warnings, (
+                "claim close error not found in reason or warnings"
+            )
             # All photo_ids must be disjoint
             succeeded_ids = {i.photo_id for i in r.succeeded}
             failed_ids = {i.photo_id for i in r.failed}
             unexec_ids = {i.photo_id for i in r.unexecuted}
-            assert not (succeeded_ids & failed_ids), "succeeded ∩ failed must be empty"
+            assert not (succeeded_ids & failed_ids)
             assert not (succeeded_ids & unexec_ids)
             assert not (failed_ids & unexec_ids)
         finally:

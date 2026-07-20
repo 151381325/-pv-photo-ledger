@@ -187,12 +187,6 @@ class ArchiveService:
                         destination=destination, success=True,
                     ))
 
-                # --- post-claim: fd closed, check for close errors ---
-                if claim.close_error is not None:
-                    warnings.append(f"{photo.id}: {claim.close_error}")
-                if db_close_error is not None:
-                    warnings.append(f"{photo.id}: {db_close_error}")
-
             except PermissionError as exc:
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=src_path,
@@ -216,6 +210,12 @@ class ArchiveService:
                     reason=f"目标创建失败: {exc}",
                 ))
                 continue
+            finally:
+                # claim.close_error is set by __exit__ — always consume it
+                if claim.close_error is not None:
+                    warnings.append(f"{photo.id}: {claim.close_error}")
+                if db_close_error is not None:
+                    warnings.append(f"{photo.id}: {db_close_error}")
 
         return ArchiveBatchResult(
             succeeded=tuple(succeeded),

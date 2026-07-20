@@ -209,8 +209,10 @@ class TestClaim:
             ):
                 claim = c
                 raise RuntimeError("business error")
-            # close_error must NOT be set when body raised
-            assert claim is not None and claim.close_error is None
+            # close_error IS set even when body raised
+            assert claim is not None
+            assert claim.close_error is not None
+            assert "关闭" in claim.close_error
         finally:
             for fd in saved_fds:
                 with contextlib.suppress(OSError):

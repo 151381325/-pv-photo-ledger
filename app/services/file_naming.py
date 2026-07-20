@@ -105,16 +105,18 @@ class Claim:
                 counter += 1
 
     def __exit__(self, *args: object) -> None:
+        """Release the claim fd.
+
+        Always idempotent.  If *close* fails, the error is stored in
+        *close_error* regardless of whether the body raised — but the
+        original body exception is never masked or replaced.
+        """
         if self._closed:
             return
         self._closed = True
         if self._fd >= 0:
-            exc_type = args[0] if args else None
             try:
                 os.close(self._fd)
             except OSError as exc:
-                if exc_type is not None:
-                    pass  # body exception exists — don't mask it
-                else:
-                    self.close_error = f"文件关闭异常: {exc}"
+                self.close_error = f"文件关闭异常: {exc}"
             self._fd = -1
