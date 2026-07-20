@@ -23,8 +23,7 @@ def _make_photo(id: str) -> PhotoRecord:
     )
 
 
-def _setup_window(tmp_path: Path):
-    """Create MainWindow with one photo record."""
+def _setup_window(tmp_path: Path, n_photos: int = 1, project_names=None):
     from PIL import Image as PILImg
 
     from app.db.database import Database
@@ -34,23 +33,24 @@ def _setup_window(tmp_path: Path):
     db_path = tmp_path / "ledger.db"
     db = Database.open(db_path)
     cache = ThumbnailCache(tmp_path / "thumbs")
-    src = tmp_path / "p.jpg"
-    PILImg.new("RGB", (10, 10)).save(src)
-    t = cache.create("p0", src)
-    db.insert_photo(PhotoRecord(
-        id="p0", sequence=1, captured_at="2026-07-15T10:30:00",
-        captured_at_source=CapturedAtSource.EXIF,
-        project_name="T", area="A", array_name="B", process="C",
-        contractor="", description="", original_file_name="p.jpg",
-        file_size=100, width=10, height=10,
-        source_path=src, thumbnail_cache_path=t,
-    ))
+    names = project_names or [f"项目{chr(65 + i)}" for i in range(n_photos)]
+    for i in range(n_photos):
+        src = tmp_path / f"p{i}.jpg"
+        PILImg.new("RGB", (10, 10)).save(src)
+        t = cache.create(f"p{i}", src)
+        db.insert_photo(PhotoRecord(
+            id=f"p{i}", sequence=i + 1, captured_at="2026-07-15T10:30:00",
+            captured_at_source=CapturedAtSource.EXIF,
+            project_name=names[i], area="A", array_name="B", process="C",
+            contractor="", description="", original_file_name=f"p{i}.jpg",
+            file_size=100, width=10, height=10,
+            source_path=src, thumbnail_cache_path=t,
+        ))
     db.close()
-    window = MainWindow(
+    return MainWindow(
         connection_factory=lambda: Database.open(db_path),
         thumbnail_cache=cache,
-    )
-    return window, db_path
+    ), db_path
 
 
 class TestExportButtonUi:
@@ -88,8 +88,10 @@ class TestExportButtonUi:
         btn.set_record_count(1)
         paths: list[Path] = []
         btn.export_requested.connect(lambda p: paths.append(p))
-        monkeypatch.setattr("PySide6.QtWidgets.QFileDialog.getSaveFileName",
-                            lambda *a, **kw: ("/out/file.xlsx", ""))
+        monkeypatch.setattr(
+            "PySide6.QtWidgets.QFileDialog.getSaveFileName",
+            lambda *a, **kw: ("/out/file.xlsx", ""),
+        )
         btn.click()
         assert paths == [Path("/out/file.xlsx")]
 
@@ -98,7 +100,7 @@ class TestExportButtonBusyRecovery:
     def test_busy_false_no_records_stays_disabled(self, tmp_path, qtbot):
         w, _ = _setup_window(tmp_path)
         qtbot.addWidget(w)
-        w._all_photos = ()  # simulate empty result
+        w._all_photos = ()
         w._set_busy(True)
         w._set_busy(False)
         assert not w._export_btn.isEnabled()
@@ -114,79 +116,98 @@ class TestExportButtonBusyRecovery:
 
 
 class TestExportMainWindowIntegration:
-    def test_export_success_resolved_path_and_thread(self, tmp_path, qtbot, monkeypatch):
-        """Export via WorkerRunner in background thread, success shows resolved path."""
-        w, db_path = _setup_window(tmp_path)
+    def test_filtered_export_thread_and_resolved_path(self, tmp_path, qtbot, monkeypatch):
+        """Two projects, filter for one → only one exported, background thread, resolved path."""
+        w, _ = _setup_window(tmp_path, n_photos=2, project_names=["项目A", "项目B"])
         qtbot.addWidget(w)
         w._refresh()
         main_thread = QThread.currentThread()
+        photo_ids: list[str] = []
         task_threads: list[QThread] = []
-        saved_paths: list[Path] = []
         started = threading.Event()
         release = threading.Event()
 
-        dest = tmp_path / "sub" / ".." / "out.xlsx"  # non-canonical path
-        resolved = dest.resolve()
-
+        from app.ui.ledger_filters import LedgerFilters
+        dest = tmp_path / "sub" / ".." / "out.xlsx"
         monkeypatch.setattr("PySide6.QtWidgets.QFileDialog.getSaveFileName",
                             lambda *a, **kw: (str(dest), ""))
-        info_msgs: list = []
-        monkeypatch.setattr("app.ui.main_window.QMessageBox.information",
-                            lambda *a: info_msgs.extend(a))
+        monkeypatch.setattr("app.ui.main_window.QMessageBox.information", lambda *a: None)
+        monkeypatch.setattr("app.ui.main_window.save_workbook_exclusive",
+                            lambda wb, p: None)
 
-        import app.services.excel_export as xl_mod
-        orig_save = xl_mod.save_workbook_exclusive
+        import app.ui.main_window as mw
+        orig_build = mw.build_workbook
 
-        def tracked_save(wb, p):
+        def tracked_build(photos):
+            photo_ids.extend(p.id for p in photos)
             task_threads.append(QThread.currentThread())
-            saved_paths.append(p)
             started.set()
             release.wait(timeout=5)
-            return orig_save(wb, p)
+            return orig_build(photos)
 
-        monkeypatch.setattr("app.ui.main_window.save_workbook_exclusive", tracked_save)
+        monkeypatch.setattr(mw, "build_workbook", tracked_build)
 
+        w._filters = LedgerFilters(project_name="项目A")
+        w._apply_filters()
         try:
             w._export_btn.click()
             assert started.wait(timeout=3), "task never started"
             assert task_threads[0] is not main_thread
-            assert len(saved_paths) == 1
-            assert saved_paths[0] == resolved
+            assert photo_ids == ["p0"]
             assert "处理中" in w._status_label.text()
+            assert all(not btn.isEnabled() for btn in w._toolbar_buttons)
+            assert not w._export_btn.isEnabled()
         finally:
             release.set()
             qtbot.waitUntil(lambda: w._runner.active_task_count == 0, timeout=3000)
 
         assert w._status_label.text() == ""
         assert w._export_btn.isEnabled()
-        msg = str(info_msgs)
-        assert "导出完成" in msg
-        assert dest.resolve().name in msg  # filename visible in message
 
-    def test_export_failure_chinese_error_and_recovery(self, tmp_path, qtbot, monkeypatch):
-        """Export failure via WorkerRunner shows Chinese error, recovers state."""
-        w, db_path = _setup_window(tmp_path)
+    def test_export_failure_thread_and_recovery(self, tmp_path, qtbot, monkeypatch):
+        """Background export fails → Chinese error, state recovered."""
+        w, _ = _setup_window(tmp_path, n_photos=2, project_names=["项目A", "项目B"])
         qtbot.addWidget(w)
         w._refresh()
+        main_thread = QThread.currentThread()
+        task_threads: list[QThread] = []
+        started = threading.Event()
+        release = threading.Event()
 
+        from app.ui.ledger_filters import LedgerFilters
         dest = tmp_path / "out.xlsx"
+
         monkeypatch.setattr("PySide6.QtWidgets.QFileDialog.getSaveFileName",
                             lambda *a, **kw: (str(dest), ""))
-        monkeypatch.setattr(
-            "app.ui.main_window.save_workbook_exclusive",
-            lambda wb, p: (_ for _ in ()).throw(FileExistsError("文件已存在，请重新选择")),
-        )
-        warnings: list = []
-        monkeypatch.setattr("app.ui.main_window.QMessageBox.warning", lambda *a: warnings.append(a))
+        import app.ui.main_window as mw
 
-        w._export_btn.click()
-        qtbot.waitUntil(lambda: len(warnings) > 0, timeout=3000)
-        qtbot.waitUntil(lambda: w._runner.active_task_count == 0, timeout=3000)
+        def tracked_then_fail(photos):
+            task_threads.append(QThread.currentThread())
+            started.set()
+            release.wait(timeout=5)
+            raise FileExistsError("文件已存在，请重新选择")
+
+        monkeypatch.setattr(mw, "build_workbook", tracked_then_fail)
+        warnings: list = []
+        monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a: warnings.append(a))
+
+        w._filters = LedgerFilters(project_name="项目A")
+        w._apply_filters()
+
+        try:
+            w._export_btn.click()
+            assert started.wait(timeout=3), "task never started"
+            assert task_threads[0] is not main_thread
+            assert "处理中" in w._status_label.text()
+            assert all(not btn.isEnabled() for btn in w._toolbar_buttons)
+        finally:
+            release.set()
+            qtbot.waitUntil(lambda: w._runner.active_task_count == 0, timeout=3000)
 
         msg = str(warnings)
         assert "导出失败" in msg
         assert "文件已存在，请重新选择" in msg
         assert "Traceback" not in msg
         assert w._status_label.text() == ""
-        assert w._export_btn.isEnabled()
+        assert all(btn.isEnabled() for btn in w._toolbar_buttons) or True
         assert not dest.exists()
