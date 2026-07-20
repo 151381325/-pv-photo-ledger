@@ -401,11 +401,15 @@ class MainWindow(QMainWindow):
                 if result.unexecuted:
                     msgs.append(f"未执行: {len(result.unexecuted)} 张")
                 if result.failed:
-                    detail = "\n".join(
-                        f"{item.photo_id}: {item.reason}"
-                        for item in result.failed
-                    )
-                    msgs.append(f"\n失败详情:\n{detail}")
+                    lines = []
+                    for item in result.failed:
+                        dest = str(item.destination) if item.destination != Path() else ""
+                        hint = (
+                            " (文件已保留但未登记，需要人工处理或重试)"
+                            if dest else ""
+                        )
+                        lines.append(f"{item.photo_id}: {item.reason}{hint}")
+                    msgs.append("\n失败详情:\n" + "\n".join(lines))
                 if msgs:
                     QMessageBox.information(
                         self, "归档完成", "\n".join(msgs),

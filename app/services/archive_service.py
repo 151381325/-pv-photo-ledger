@@ -1,4 +1,5 @@
 import errno
+import os
 import shutil
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -52,22 +53,35 @@ class ArchiveService:
                 ))
                 continue
 
-            # Source-level errors: item failure, continue
-            if not photo.source_path.is_file():
+            # --- source-level check: item failure, continue ---
+            # Explicitly verify source is readable (distinguishes source vs dest errors)
+            try:
+                if not photo.source_path.is_file():
+                    raise FileNotFoundError
+                # Probe readability
+                with open(photo.source_path, "rb") as _probe:
+                    pass
+            except PermissionError:
+                failed.append(ArchiveItemResult(
+                    photo_id=photo.id, source_path=photo.source_path,
+                    destination=Path(), success=False, reason="源文件不可读取",
+                ))
+                continue
+            except Exception:
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=Path(), success=False, reason="源文件不存在",
                 ))
                 continue
 
-            # Build path and atomically claim destination
+            # --- build path and atomically claim destination ---
             rel = build_relative_path(photo)
             candidate = root / rel
+            fd = -1
 
             try:
-                destination = atomic_claim_path(candidate)
+                destination, fd = atomic_claim_path(candidate)
             except PermissionError as exc:
-                # Can't create destination → fatal for batch
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=candidate, success=False,
@@ -91,51 +105,65 @@ class ArchiveService:
                 ))
                 continue
 
-            # Copy — keep destination on failure for manual handling / _02 retry
+            # --- copy (claim fd held until this block exits) ---
+            copy_error: str | None = None
+            fatal = False
             try:
                 shutil.copy2(photo.source_path, destination)
             except PermissionError:
-                # Destination write error → fatal
+                copy_error = "目标写入权限不足"
+                fatal = True
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    copy_error = "磁盘空间不足"
+                    fatal = True
+                else:
+                    copy_error = f"复制失败: {exc}"
+            finally:
+                if copy_error is not None:
+                    os.close(fd)
+                    fd = -1
+
+            if copy_error is not None:
+                failed.append(ArchiveItemResult(
+                    photo_id=photo.id, source_path=photo.source_path,
+                    destination=destination, success=False, reason=copy_error,
+                ))
+                if fatal:
+                    stopped_early = True
+                continue
+
+            # --- verify copy size ---
+            try:
+                src_size = photo.source_path.stat().st_size
+                dst_size = destination.stat().st_size
+            except OSError as exc:
+                os.close(fd)
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=destination, success=False,
-                    reason="目标写入权限不足",
+                    reason=f"校验文件大小失败: {exc}",
                 ))
-                stopped_early = True
-                continue
-            except OSError as exc:
-                if exc.errno == errno.ENOSPC:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=photo.source_path,
-                        destination=destination, success=False,
-                        reason="磁盘空间不足",
-                    ))
-                    stopped_early = True
-                else:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=photo.source_path,
-                        destination=destination, success=False,
-                        reason=f"复制失败: {exc}",
-                    ))
-                # Keep destination for manual handling
                 continue
 
-            # Verify copy size
-            if destination.stat().st_size != photo.source_path.stat().st_size:
+            size_ok = src_size == dst_size
+            if not size_ok:
+                os.close(fd)
+                fd = -1
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
                     destination=destination, success=False,
                     reason="复制后文件大小不一致",
                 ))
-                # Keep the destination file for manual handling
                 continue
 
-            # Update database
-            db_error: str | None = None
+            # --- update database ---
+            update_error: str | None = None
+            close_error: str | None = None
             try:
                 db = self._db_factory()
             except Exception as exc:
-                db_error = f"数据库连接失败: {exc}"
+                update_error = f"数据库连接失败: {exc}"
             else:
                 try:
                     db.update_archive_info(
@@ -143,17 +171,27 @@ class ArchiveService:
                         ArchiveStatus.ARCHIVED,
                     )
                 except Exception as exc:
-                    db_error = f"数据库更新失败: {exc}"
+                    update_error = f"数据库更新失败: {exc}"
                 finally:
-                    db.close()
+                    try:
+                        db.close()
+                    except Exception as exc:
+                        close_error = f"数据库关闭异常: {exc}"
 
-            if db_error is not None:
+            # Release the claim fd after DB result is known
+            os.close(fd)
+            fd = -1
+
+            if update_error is not None:
+                reason = update_error
+                if close_error:
+                    reason += f"; {close_error}"
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=photo.source_path,
-                    destination=destination, success=False, reason=db_error,
+                    destination=destination, success=False, reason=reason,
                 ))
-                # Keep destination — file exists but DB not updated; needs retry
                 continue
+            # close_error alone does NOT fail the item — update succeeded
 
             succeeded.append(ArchiveItemResult(
                 photo_id=photo.id, source_path=photo.source_path,
