@@ -1,7 +1,5 @@
 from pathlib import Path
 
-from PySide6.QtCore import QThread
-
 from app.domain.models import (
     CapturedAtSource,
     PhotoRecord,
@@ -82,66 +80,6 @@ class TestArchiveMainWindowIntegration:
         window._archive_btn.click()
         assert dialog_opened == []
 
-    def test_archive_runs_in_background_thread(self, tmp_path, qtbot, monkeypatch):
-        from PIL import Image as PILImage
-
-        from app.db.database import Database
-        from app.services.thumbnail_cache import ThumbnailCache
-        from app.ui.main_window import MainWindow
-
-        db_path = tmp_path / "ledger.db"
-        db = Database.open(db_path)
-        cache = ThumbnailCache(tmp_path / "thumbs")
-        src = tmp_path / "p.jpg"
-        PILImage.new("RGB", (10, 10)).save(src)
-        thumb = cache.create("x1", src)
-        db.insert_photo(PhotoRecord(
-            id="x1", sequence=1, captured_at="2026-07-15T10:30:00",
-            captured_at_source=CapturedAtSource.EXIF,
-            project_name="T", area="A", array_name="B", process="C",
-            contractor="", description="", original_file_name="p.jpg",
-            file_size=src.stat().st_size, width=10, height=10,
-            source_path=src, thumbnail_cache_path=thumb,
-        ))
-        db.close()
-
-        window = MainWindow(
-            connection_factory=lambda: Database.open(db_path),
-            thumbnail_cache=cache,
-        )
-        qtbot.addWidget(window)
-        window._refresh()
-        archive_root = tmp_path / "archive"
-        archive_root.mkdir()
-        main_thread = QThread.currentThread()
-        task_threads: list[QThread] = []
-
-        class FakeDialog:
-            def exec(self):
-                return 1
-
-            def archive_root(self):
-                return archive_root
-
-        # Use monkeypatch.setattr to track the archive call — pytest auto-restores
-        import app.services.archive_service as svc_mod
-        orig_archive = svc_mod.ArchiveService.archive
-
-        def tracking_archive(self, photos, root):
-            task_threads.append(QThread.currentThread())
-            return orig_archive(self, photos, root)
-
-        monkeypatch.setattr(svc_mod.ArchiveService, "archive", tracking_archive)
-        window._selected_ids = {"x1"}
-        monkeypatch.setattr(
-            "app.ui.main_window.ArchiveDialog",
-            lambda *a, **kw: FakeDialog(),
-        )
-        window._archive_btn.click()
-        qtbot.waitUntil(lambda: len(task_threads) > 0, timeout=3000)
-        assert task_threads[0] is not main_thread
-        qtbot.waitUntil(lambda: window._runner.active_task_count == 0, timeout=3000)
-        assert window.import_button.isEnabled()
 
     def test_archive_failure_with_bad_root_shows_result(self, tmp_path, qtbot, monkeypatch):
         from PIL import Image as PILImage

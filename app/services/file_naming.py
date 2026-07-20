@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -61,12 +62,22 @@ def next_available_path(candidate: Path) -> Path:
 
 
 class Claim:
-    """Context manager holding an O_EXCL claim open until copy+verify+DB complete."""
+    """Context manager that holds an O_EXCL claim open.
+
+    Usage:
+        with Claim(candidate) as claim:
+            shutil.copy2(src, claim.path)
+            # verify, update DB...
+
+    The claim fd is held until the `with` block exits.  __exit__ is
+    idempotent — os.close failures are swallowed (best-effort).
+    """
 
     def __init__(self, candidate: Path) -> None:
         self._candidate = candidate
-        self.path: Path | None = None
+        self.path: Path = Path()
         self._fd: int = -1
+        self._closed: bool = False
 
     def __enter__(self) -> "Claim":
         parent = self._candidate.parent
@@ -88,12 +99,10 @@ class Claim:
                 counter += 1
 
     def __exit__(self, *args: object) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self._fd >= 0:
-            os.close(self._fd)
+            with contextlib.suppress(OSError):
+                os.close(self._fd)
             self._fd = -1
-
-
-def atomic_claim_path(candidate: Path) -> tuple[Path, int]:
-    """Legacy wrapper — prefer Claim() context manager."""
-    claim = Claim(candidate).__enter__()
-    return claim.path, claim._fd  # type: ignore[return-value]

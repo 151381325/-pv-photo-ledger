@@ -1,9 +1,8 @@
-import os
 import threading
 from pathlib import Path
 
 from app.services.file_naming import (
-    atomic_claim_path,
+    Claim,
     build_relative_path,
     next_available_path,
     sanitize_segment,
@@ -115,64 +114,67 @@ class TestNextAvailablePath:
         assert next_available_path(base).name == "x_10.txt"
 
 
-class TestAtomicClaimPath:
-    def test_claims_free_path_and_returns_fd(self, tmp_path: Path):
-        path, fd = atomic_claim_path(tmp_path / "new.jpg")
-        assert path.exists()
-        assert fd >= 0
-        os.close(fd)
+class TestClaim:
+    def test_claims_free_path(self, tmp_path: Path):
+        with Claim(tmp_path / "new.jpg") as claim:
+            assert claim.path.exists()
 
     def test_retries_on_conflict(self, tmp_path: Path):
         base = tmp_path / "file.jpg"
         base.write_text("v1")
         (tmp_path / "file_02.jpg").write_text("v2")
-        path, fd = atomic_claim_path(base)
-        assert path.name == "file_03.jpg"
-        os.close(fd)
+        with Claim(base) as claim:
+            assert claim.path.name == "file_03.jpg"
 
     def test_existing_file_unchanged_on_conflict(self, tmp_path: Path):
         base = tmp_path / "important.jpg"
         base.write_bytes(b"original-bytes")
         (tmp_path / "important_02.jpg").write_bytes(b"raced")
-        path, fd = atomic_claim_path(base)
-        os.close(fd)
+        with Claim(base):
+            pass
         assert base.read_bytes() == b"original-bytes"
 
-    def test_claim_blocks_competitor(self, tmp_path: Path):
-        """While one claim holds the fd open, a competitor cannot O_EXCL the same path."""
-        path1, fd1 = atomic_claim_path(tmp_path / "shared.jpg")
-        # Competitor must get _02, not the original
-        path2, fd2 = atomic_claim_path(tmp_path / "shared.jpg")
-        os.close(fd2)
-        os.close(fd1)
-        assert path1 != path2
-        assert "_02" in path2.name
-
-    def test_claim_released_after_close_then_reclaimable(self, tmp_path: Path):
-        path1, fd1 = atomic_claim_path(tmp_path / "x.jpg")
-        os.close(fd1)
-        # Now the path is freed — but the file still exists, so next claim gets _02
-        path2, fd2 = atomic_claim_path(tmp_path / "x.jpg")
-        os.close(fd2)
-        assert path2.name == "x_02.jpg"
+    def test_claim_released_after_with_then_reclaimable(self, tmp_path: Path):
+        with Claim(tmp_path / "x.jpg"):
+            pass
+        # File still exists, next claim gets _02
+        with Claim(tmp_path / "x.jpg") as claim:
+            assert claim.path.name == "x_02.jpg"
 
     def test_returns_path_inside_parent(self, tmp_path: Path):
         sub = tmp_path / "sub"
-        sub.mkdir()
-        path, fd = atomic_claim_path(sub / "x.jpg")
-        os.close(fd)
-        assert path.parent == sub
+        with Claim(sub / "x.jpg") as claim:
+            assert claim.path.parent == sub
+
+    def test_fd_closed_after_normal_exit(self, tmp_path: Path):
+        with Claim(tmp_path / "f.jpg") as claim:
+            pass
+        # Can't easily verify fd is closed, but the file exists and can be reopened
+        assert claim.path.exists()
+        with open(claim.path, "w") as f:
+            f.write("ok")
+        assert claim.path.read_text() == "ok"
+
+    def test_fd_closed_after_exception(self, tmp_path: Path):
+        try:
+            with Claim(tmp_path / "f.jpg") as claim:
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        # File still exists — fd was released, so we can open for write
+        assert claim.path.exists()
+        with open(claim.path, "w") as f:
+            f.write("recovered")
+        assert claim.path.read_text() == "recovered"
 
     def test_two_threads_race_same_candidate(self, tmp_path: Path):
-        """Two threads competing for the same candidate: one gets original, other gets _02."""
         results: list[Path] = []
         barrier = threading.Barrier(2, timeout=5)
 
         def competitor():
             barrier.wait()
-            path, fd = atomic_claim_path(tmp_path / "race.jpg")
-            results.append(path)
-            os.close(fd)
+            with Claim(tmp_path / "race.jpg") as claim:
+                results.append(claim.path)
 
         t1 = threading.Thread(target=competitor)
         t2 = threading.Thread(target=competitor)

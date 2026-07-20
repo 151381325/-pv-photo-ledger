@@ -74,12 +74,120 @@ class ArchiveService:
                 ))
                 continue
 
-            # --- claim destination ---
+            # --- claim + copy + verify + db ---
             rel = build_relative_path(photo)
             candidate = root / rel
 
             try:
-                claim = Claim(candidate).__enter__()
+                with Claim(candidate) as claim:
+                    destination = claim.path
+
+                    # --- copy ---
+                    copy_error: str | None = None
+                    copy_fatal = False
+                    try:
+                        shutil.copy2(src_path, destination)
+                    except PermissionError as exc:
+                        exc_fn = getattr(exc, "filename", None)
+                        if exc_fn and Path(exc_fn).resolve() == src_path.resolve():
+                            copy_error = f"源文件读取权限不足: {exc}"
+                        else:
+                            copy_error = "目标写入权限不足"
+                            copy_fatal = True
+                    except OSError as exc:
+                        if exc.errno == errno.ENOSPC:
+                            copy_error = "磁盘空间不足"
+                            copy_fatal = True
+                        else:
+                            copy_error = f"复制失败: {exc}"
+
+                    if copy_error is not None:
+                        failed.append(ArchiveItemResult(
+                            photo_id=photo.id, source_path=src_path,
+                            destination=destination, success=False,
+                            reason=copy_error,
+                        ))
+                        if copy_fatal:
+                            stopped_early = True
+                        continue
+
+                    # --- verify sizes ---
+                    try:
+                        src_size = src_path.stat().st_size
+                    except OSError as exc:
+                        failed.append(ArchiveItemResult(
+                            photo_id=photo.id, source_path=src_path,
+                            destination=destination, success=False,
+                            reason=f"源文件大小校验失败: {exc}",
+                        ))
+                        continue
+
+                    try:
+                        dst_size = destination.stat().st_size
+                    except PermissionError:
+                        failed.append(ArchiveItemResult(
+                            photo_id=photo.id, source_path=src_path,
+                            destination=destination, success=False,
+                            reason="目标文件大小校验权限不足",
+                        ))
+                        stopped_early = True
+                        continue
+                    except OSError as exc:
+                        failed.append(ArchiveItemResult(
+                            photo_id=photo.id, source_path=src_path,
+                            destination=destination, success=False,
+                            reason=f"目标文件大小校验失败: {exc}",
+                        ))
+                        continue
+
+                    if src_size != dst_size:
+                        failed.append(ArchiveItemResult(
+                            photo_id=photo.id, source_path=src_path,
+                            destination=destination, success=False,
+                            reason="复制后文件大小不一致",
+                        ))
+                        continue
+
+                    # --- update database ---
+                    update_error: str | None = None
+                    close_error: str | None = None
+                    try:
+                        db = self._db_factory()
+                    except Exception as exc:
+                        update_error = f"数据库连接失败: {exc}"
+                    else:
+                        try:
+                            db.update_archive_info(
+                                photo.id, destination.name, destination,
+                                ArchiveStatus.ARCHIVED,
+                            )
+                        except Exception as exc:
+                            update_error = f"数据库更新失败: {exc}"
+                        finally:
+                            try:
+                                db.close()
+                            except Exception as exc:
+                                close_error = f"数据库关闭异常: {exc}"
+
+                    if update_error is not None:
+                        reason = update_error
+                        if close_error:
+                            reason += f"; {close_error}"
+                        failed.append(ArchiveItemResult(
+                            photo_id=photo.id, source_path=src_path,
+                            destination=destination, success=False,
+                            reason=reason,
+                        ))
+                        continue
+
+                    if close_error is not None:
+                        warnings.append(f"{photo.id}: {close_error}")
+
+                    succeeded.append(ArchiveItemResult(
+                        photo_id=photo.id, source_path=src_path,
+                        destination=destination, success=True,
+                    ))
+
             except PermissionError as exc:
                 failed.append(ArchiveItemResult(
                     photo_id=photo.id, source_path=src_path,
@@ -103,129 +211,6 @@ class ArchiveService:
                     reason=f"目标创建失败: {exc}",
                 ))
                 continue
-
-            destination = claim.path
-
-            try:
-                # --- copy ---
-                copy_error: str | None = None
-                copy_fatal = False
-                try:
-                    shutil.copy2(src_path, destination)
-                except PermissionError as exc:
-                    # Distinguish source vs destination error by filename
-                    exc_filename = getattr(exc, "filename", None)
-                    if exc_filename and Path(exc_filename).resolve() == src_path.resolve():
-                        copy_error = f"源文件读取权限不足: {exc}"
-                        copy_fatal = False
-                    else:
-                        copy_error = "目标写入权限不足"
-                        copy_fatal = True
-                except OSError as exc:
-                    if exc.errno == errno.ENOSPC:
-                        copy_error = "磁盘空间不足"
-                        copy_fatal = True
-                    else:
-                        copy_error = f"复制失败: {exc}"
-
-                if copy_error is not None:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=src_path,
-                        destination=destination, success=False,
-                        reason=copy_error,
-                    ))
-                    if copy_fatal:
-                        stopped_early = True
-                    claim.__exit__(None, None, None)
-                    continue
-
-                # --- verify sizes ---
-                try:
-                    src_size = src_path.stat().st_size
-                except OSError as exc:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=src_path,
-                        destination=destination, success=False,
-                        reason=f"源文件大小校验失败: {exc}",
-                    ))
-                    claim.__exit__(None, None, None)
-                    continue
-
-                try:
-                    dst_size = destination.stat().st_size
-                except PermissionError:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=src_path,
-                        destination=destination, success=False,
-                        reason="目标文件大小校验权限不足",
-                    ))
-                    stopped_early = True
-                    claim.__exit__(None, None, None)
-                    continue
-                except OSError as exc:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=src_path,
-                        destination=destination, success=False,
-                        reason=f"目标文件大小校验失败: {exc}",
-                    ))
-                    claim.__exit__(None, None, None)
-                    continue
-
-                if src_size != dst_size:
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=src_path,
-                        destination=destination, success=False,
-                        reason="复制后文件大小不一致",
-                    ))
-                    claim.__exit__(None, None, None)
-                    continue
-
-                # --- update database ---
-                update_error: str | None = None
-                close_error: str | None = None
-                try:
-                    db = self._db_factory()
-                except Exception as exc:
-                    update_error = f"数据库连接失败: {exc}"
-                else:
-                    try:
-                        db.update_archive_info(
-                            photo.id, destination.name, destination,
-                            ArchiveStatus.ARCHIVED,
-                        )
-                    except Exception as exc:
-                        update_error = f"数据库更新失败: {exc}"
-                    finally:
-                        try:
-                            db.close()
-                        except Exception as exc:
-                            close_error = f"数据库关闭异常: {exc}"
-
-                if update_error is not None:
-                    reason = update_error
-                    if close_error:
-                        reason += f"; {close_error}"
-                    failed.append(ArchiveItemResult(
-                        photo_id=photo.id, source_path=src_path,
-                        destination=destination, success=False,
-                        reason=reason,
-                    ))
-                    claim.__exit__(None, None, None)
-                    continue
-
-                # Update succeeded — record succeeded; close_error becomes a warning
-                if close_error is not None:
-                    warnings.append(f"{photo.id}: {close_error}")
-
-                succeeded.append(ArchiveItemResult(
-                    photo_id=photo.id, source_path=src_path,
-                    destination=destination, success=True,
-                ))
-
-            finally:
-                # Always release claim fd
-                if claim._fd >= 0:
-                    claim.__exit__(None, None, None)
 
         return ArchiveBatchResult(
             succeeded=tuple(succeeded),

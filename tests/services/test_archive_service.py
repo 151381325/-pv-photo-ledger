@@ -412,14 +412,21 @@ class TestDbCloseWarnings:
 
 class TestConcurrentArchive:
     def test_two_threads_produce_original_and_02(self, tmp_path: Path):
-        """Two concurrent archives with same candidate → original and _02, both intact."""
+        """Two concurrent archives with same candidate → {original, _02}, both byte-identical."""
         db_path = tmp_path / "ledger.db"
         db = Database.open(db_path)
         cache = ThumbnailCache(tmp_path / "thumbs")
+        # Different content for each source
+        from PIL import Image as PILImg
         src_a = tmp_path / "a.jpg"
         src_b = tmp_path / "b.jpg"
-        _make_jpeg(src_a)
-        _make_jpeg(src_b)
+        img_a = PILImg.new("RGB", (20, 20), color=(255, 0, 0))
+        img_b = PILImg.new("RGB", (20, 20), color=(0, 255, 0))
+        img_a.save(src_a)
+        img_b.save(src_b)
+        bytes_a = src_a.read_bytes()
+        bytes_b = src_b.read_bytes()
+        assert bytes_a != bytes_b, "sources must differ"
         thumb_a = cache.create("pa", src_a)
         thumb_b = cache.create("pb", src_b)
         # Both photos produce the SAME candidate filename
@@ -430,30 +437,36 @@ class TestConcurrentArchive:
         archive_root = tmp_path / "archive"
         archive_root.mkdir()
 
-        results: list = []
+        results: dict[str, tuple] = {}
+        ready = threading.Event()
 
-        def do_archive(photo):
+        def do_archive(photo, expected_bytes):
             svc = ArchiveService(lambda: Database.open(db_path))
+            ready.set()
             r = svc.archive((photo,), archive_root)
-            results.append(r)
+            results[photo.id] = (r, expected_bytes)
 
-        t1 = threading.Thread(target=do_archive, args=(db.list_photos()[0],))
-        t2 = threading.Thread(target=do_archive, args=(db.list_photos()[1],))
+        photos = tuple(db.list_photos())
+        t1 = threading.Thread(target=do_archive, args=(photos[0], bytes_a))
+        t2 = threading.Thread(target=do_archive, args=(photos[1], bytes_b))
         t1.start()
         t2.start()
         t1.join(timeout=10)
         t2.join(timeout=10)
 
         assert len(results) == 2
-        dests = []
-        for r in results:
-            assert len(r.succeeded) == 1
-            dests.append(r.succeeded[0].destination)
-        names = {d.name for d in dests}
-        assert len(names) == 2  # different names
-        # Both files have correct content
-        for dest in dests:
-            assert dest.stat().st_size > 0
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+
+        dests = {}
+        for pid, (r, expected) in results.items():
+            assert len(r.succeeded) == 1, f"{pid} must succeed"
+            dest = r.succeeded[0].destination
+            dests[pid] = dest
+            assert dest.read_bytes() == expected, f"{pid} bytes mismatch"
+
+        names = {d.name for d in dests.values()}
+        assert len(names) == 2, f"expected 2 unique names, got {names}"
 
 
 class TestStaticSafety:
