@@ -13,10 +13,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.domain.models import PhotoPatch, PhotoRecord
+from app.services.archive_service import ArchiveService
 from app.services.import_service import ImportService
 from app.services.thumbnail_cache import ThumbnailCache
 from app.ui.ledger_controller import ConnectionFactory, LedgerController
 from app.ui.ledger_filters import LedgerFilters, filter_photos
+from app.ui.widgets.archive_dialog import ArchiveDialog
 from app.ui.widgets.batch_editor import BatchEditor
 from app.ui.widgets.import_button import ImportButton
 from app.ui.widgets.ledger_filters import LedgerFilterWidget
@@ -52,10 +54,12 @@ class MainWindow(QMainWindow):
         self._grid_btn = QPushButton("网格视图")
         self._table_btn = QPushButton("列表视图")
         self._delete_btn = QPushButton("删除选中")
+        self._archive_btn = QPushButton("归档照片")
 
         self._status_label = QLabel("")
         self._toolbar_buttons = [
-            self.import_button, self._grid_btn, self._table_btn, self._delete_btn,
+            self.import_button, self._grid_btn, self._table_btn,
+            self._delete_btn, self._archive_btn,
         ]
 
         toolbar = QHBoxLayout()
@@ -63,6 +67,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._grid_btn)
         toolbar.addWidget(self._table_btn)
         toolbar.addWidget(self._delete_btn)
+        toolbar.addWidget(self._archive_btn)
         toolbar.addWidget(self._status_label)
         toolbar.addStretch()
 
@@ -125,6 +130,7 @@ class MainWindow(QMainWindow):
         self._grid_btn.clicked.connect(lambda: self._stack.setCurrentIndex(0))
         self._table_btn.clicked.connect(lambda: self._stack.setCurrentIndex(1))
         self._delete_btn.clicked.connect(self._on_delete)
+        self._archive_btn.clicked.connect(self._on_archive)
 
         # --- initial refresh ---
         self._refresh()
@@ -351,6 +357,56 @@ class MainWindow(QMainWindow):
         def _on_error(msg: str) -> None:
             try:
                 QMessageBox.warning(self, "删除失败", msg)
+            finally:
+                self._set_busy(False)
+
+        self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
+
+    # ------------------------------------------------------------------
+    # archive
+    # ------------------------------------------------------------------
+
+    def _on_archive(self) -> None:
+        ids = tuple(self._selected_ids)
+        if not ids:
+            return
+
+        photos = [p for p in self._all_photos if p.id in ids]
+        if not photos:
+            return
+
+        dlg = ArchiveDialog(tuple(photos), self)
+        if not dlg.exec():
+            return
+
+        root = dlg.archive_root()
+        if root is None:
+            return
+
+        self._set_busy(True)
+
+        def _task() -> object:
+            svc = ArchiveService(self._db_factory)
+            return svc.archive(tuple(photos), root)
+
+        def _on_done(r: object) -> None:
+            try:
+                from app.domain.models import ArchiveBatchResult
+                result: ArchiveBatchResult = r  # type: ignore[assignment]
+                if result.failed:
+                    detail = "\n".join(
+                        f"{item.photo_id}: {item.reason}" for item in result.failed
+                    )
+                    QMessageBox.warning(self, "归档失败", detail)
+                if result.stopped_early:
+                    QMessageBox.warning(self, "归档中断", "批次已提前停止。")
+                self._refresh()
+            finally:
+                self._set_busy(False)
+
+        def _on_error(msg: str) -> None:
+            try:
+                QMessageBox.warning(self, "归档失败", msg)
             finally:
                 self._set_busy(False)
 

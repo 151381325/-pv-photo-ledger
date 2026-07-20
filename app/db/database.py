@@ -200,6 +200,17 @@ class Database:
                 values,
             )
 
+    def update_archive_info(
+        self, photo_id: str, new_file_name: str, archived_path: Path, status: str,
+    ) -> None:
+        now = _now_iso()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE photos SET new_file_name = ?, archived_path = ?, "
+                "archive_status = ?, updated_at = ? WHERE id = ?",
+                (new_file_name, str(archived_path), status, now, photo_id),
+            )
+
     def delete_photo(self, photo_id: str) -> Path:
         row = self._conn.execute(
             "SELECT thumbnail_cache_path FROM photos WHERE id = ?", (photo_id,)
