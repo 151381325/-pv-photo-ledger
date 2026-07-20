@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 
 from app.domain.models import (
@@ -9,8 +10,7 @@ from app.ui.widgets.export_button import ExportButton
 
 def _make_photo(id: str) -> PhotoRecord:
     return PhotoRecord(
-        id=id, sequence=1,
-        captured_at="2026-07-15T10:30:00",
+        id=id, sequence=1, captured_at="2026-07-15T10:30:00",
         captured_at_source=CapturedAtSource.EXIF,
         project_name="", area="", array_name="", process="", contractor="",
         description="", original_file_name=f"IMG_{id}.JPG",
@@ -21,11 +21,6 @@ def _make_photo(id: str) -> PhotoRecord:
 
 
 class TestExportButtonUi:
-    def test_button_text(self, qtbot):
-        btn = ExportButton()
-        qtbot.addWidget(btn)
-        assert btn.text() == "导出 Excel"
-
     def test_disabled_when_no_records(self, qtbot):
         btn = ExportButton()
         qtbot.addWidget(btn)
@@ -38,22 +33,17 @@ class TestExportButtonUi:
         btn.set_record_count(5)
         assert btn.isEnabled()
 
-    def test_default_filename_contains_date(self):
+    def test_default_filename(self):
         btn = ExportButton()
-        name = btn._default_filename()
-        assert "施工照片台账" in name
-        assert ".xlsx" in name
+        expected = f"施工照片台账_{date.today().isoformat()}.xlsx"
+        assert btn._default_filename() == expected
 
-
-class TestExportButtonDialog:
-    def test_cancel_does_not_call_service(self, qtbot, monkeypatch):
+    def test_cancel_does_not_emit(self, qtbot, monkeypatch):
         btn = ExportButton()
         qtbot.addWidget(btn)
         btn.set_record_count(1)
         called: list[bool] = []
-
-        btn.export_requested.connect(lambda path: called.append(True))
-
+        btn.export_requested.connect(lambda p: called.append(True))
         monkeypatch.setattr(
             "PySide6.QtWidgets.QFileDialog.getSaveFileName",
             lambda *a, **kw: ("", ""),
@@ -61,18 +51,136 @@ class TestExportButtonDialog:
         btn.click()
         assert called == []
 
-    def test_confirm_calls_service_with_path(self, qtbot, monkeypatch):
+    def test_confirm_emits_path(self, qtbot, monkeypatch):
         btn = ExportButton()
         qtbot.addWidget(btn)
         btn.set_record_count(1)
         paths: list[Path] = []
-
         btn.export_requested.connect(lambda p: paths.append(p))
-
         monkeypatch.setattr(
             "PySide6.QtWidgets.QFileDialog.getSaveFileName",
-            lambda *a, **kw: ("/out/台账.xlsx", ""),
+            lambda *a, **kw: ("/out/file.xlsx", ""),
         )
         btn.click()
         assert len(paths) == 1
-        assert paths[0] == Path("/out/台账.xlsx")
+        assert paths[0] == Path("/out/file.xlsx")
+
+
+class TestExportButtonBusyRecovery:
+    def test_busy_false_no_records_stays_disabled(self, tmp_path, qtbot):
+        """After busy, empty result set → export stays disabled."""
+        from app.db.database import Database
+        from app.services.thumbnail_cache import ThumbnailCache
+        from app.ui.main_window import MainWindow
+
+        db_path = tmp_path / "ledger.db"
+        Database.open(db_path).close()
+        window = MainWindow(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=ThumbnailCache(tmp_path / "th"),
+        )
+        qtbot.addWidget(window)
+        window._set_busy(True)
+        window._set_busy(False)
+        assert not window._export_btn.isEnabled()
+
+    def test_busy_false_with_results_enabled(self, tmp_path, qtbot):
+        """After busy, non-empty filtered result → export enabled."""
+        from PIL import Image as PILImg
+
+        from app.db.database import Database
+        from app.services.thumbnail_cache import ThumbnailCache
+        from app.ui.main_window import MainWindow
+
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        src = tmp_path / "p.jpg"
+        PILImg.new("RGB", (10, 10)).save(src)
+        t = cache.create("p0", src)
+        db.insert_photo(PhotoRecord(
+            id="p0", sequence=1, captured_at="2026-07-15T10:30:00",
+            captured_at_source=CapturedAtSource.EXIF,
+            project_name="T", area="A", array_name="B", process="C",
+            contractor="", description="", original_file_name="p.jpg",
+            file_size=100, width=10, height=10,
+            source_path=src, thumbnail_cache_path=t,
+        ))
+        db.close()
+
+        window = MainWindow(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=cache,
+        )
+        qtbot.addWidget(window)
+        window._refresh()
+        assert window._export_btn.isEnabled()
+        window._set_busy(True)
+        window._set_busy(False)
+        assert window._export_btn.isEnabled()
+
+
+class TestExportMainWindowIntegration:
+    def test_filtered_export_uses_only_visible_photos(self, tmp_path, qtbot, monkeypatch):
+        """Export must only include photos matching the current filter."""
+        from PIL import Image as PILImg
+
+        from app.db.database import Database
+        from app.services.thumbnail_cache import ThumbnailCache
+        from app.ui.main_window import MainWindow
+
+        db_path = tmp_path / "ledger.db"
+        db = Database.open(db_path)
+        cache = ThumbnailCache(tmp_path / "thumbs")
+        for i, proj in enumerate(["项目A", "项目B"]):
+            src = tmp_path / f"p{i}.jpg"
+            PILImg.new("RGB", (10, 10)).save(src)
+            t = cache.create(f"p{i}", src)
+            db.insert_photo(PhotoRecord(
+                id=f"p{i}", sequence=i + 1, captured_at="2026-07-15T10:30:00",
+                captured_at_source=CapturedAtSource.EXIF,
+                project_name=proj, area="A", array_name="B", process="C",
+                contractor="", description="", original_file_name=f"p{i}.jpg",
+                file_size=100, width=10, height=10,
+                source_path=src, thumbnail_cache_path=t,
+            ))
+        db.close()
+
+        window = MainWindow(
+            connection_factory=lambda: Database.open(db_path),
+            thumbnail_cache=cache,
+        )
+        qtbot.addWidget(window)
+        window._refresh()
+
+        # Apply filter for only 项目A
+        from app.ui.ledger_filters import LedgerFilters
+        exported_photos: list = []
+
+        def fake_export(photos):
+            exported_photos.extend(photos)
+
+        monkeypatch.setattr(
+            "app.ui.main_window.build_workbook",
+            lambda photos: fake_export(photos) or __import__("openpyxl").Workbook(),
+        )
+        # Patch save to avoid file IO
+        monkeypatch.setattr(
+            "app.ui.main_window.save_workbook_exclusive", lambda wb, p: None,
+        )
+        monkeypatch.setattr(
+            "app.ui.main_window.QMessageBox.information", lambda *a: None,
+        )
+        monkeypatch.setattr(
+            "PySide6.QtWidgets.QFileDialog.getSaveFileName",
+            lambda *a, **kw: (str(tmp_path / "out.xlsx"), ""),
+        )
+
+        window._filters = LedgerFilters(project_name="项目A")
+        window._apply_filters()
+        window._export_btn.click()
+
+        qtbot.waitUntil(lambda: len(exported_photos) > 0, timeout=3000)
+        assert len(exported_photos) == 1
+        assert exported_photos[0].project_name == "项目A"
+

@@ -1,5 +1,6 @@
 import contextlib
 import os
+import shutil
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -23,21 +24,6 @@ HEADERS = (
     "备注",
 )
 
-_COLUMN_WIDTHS = {
-    "A": 8,
-    "B": 14,
-    "C": 20,
-    "D": 14,
-    "E": 12,
-    "F": 14,
-    "G": 16,
-    "H": 20,
-    "I": 24,
-    "J": 24,
-    "K": 40,
-    "L": 20,
-}
-
 
 def photo_to_row(photo: PhotoRecord) -> tuple:
     photo_path = (
@@ -47,23 +33,17 @@ def photo_to_row(photo: PhotoRecord) -> tuple:
     )
     date_str = photo.captured_at[:10] if len(photo.captured_at) >= 10 else photo.captured_at
     return (
-        photo.sequence,
-        date_str,
-        photo.project_name,
-        photo.area,
-        photo.array_name,
-        photo.process,
-        photo.contractor,
-        photo.description,
-        photo.original_file_name,
-        photo.new_file_name,
-        photo_path,
-        photo.notes,
+        photo.sequence, date_str, photo.project_name, photo.area,
+        photo.array_name, photo.process, photo.contractor,
+        photo.description, photo.original_file_name,
+        photo.new_file_name, photo_path, photo.notes,
     )
 
 
 def apply_column_widths(sheet) -> None:
-    for col_letter, width in _COLUMN_WIDTHS.items():
+    _w = [8, 14, 20, 14, 12, 14, 16, 20, 24, 24, 40, 20]
+    _W = {c: w for c, w in zip("ABCDEFGHIJKL", _w, strict=True)}
+    for col_letter, width in _W.items():
         sheet.column_dimensions[col_letter].width = width
 
 
@@ -81,41 +61,38 @@ def build_workbook(photos: Sequence[PhotoRecord]) -> Workbook:
 
 
 def save_workbook_exclusive(workbook: Workbook, destination: Path) -> None:
-    """Save workbook to *destination* using exclusive creation.
-
-    Uses a temp file + atomic link strategy to avoid overwriting.
-    Raises FileExistsError if *destination* already exists.
-    """
+    """Save to *destination* using exclusive creation — never overwrites."""
     dest = destination.resolve()
     if dest.exists():
         raise FileExistsError(f"文件已存在: {dest}")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp = Path(tempfile.mktemp(suffix=".xlsx", dir=str(dest.parent)))
+    tmp_file = tempfile.NamedTemporaryFile(  # noqa: SIM115
+        suffix=".xlsx", dir=str(dest.parent), delete=False,
+    )
+    tmp_path = Path(tmp_file.name)
+    tmp_file.close()
 
     try:
-        workbook.save(str(tmp))
+        workbook.save(str(tmp_path))
 
         # Try hard link first (atomic on same filesystem)
         try:
-            os.link(str(tmp), str(dest))
+            os.link(str(tmp_path), str(dest))
+        except FileExistsError:
+            raise
         except OSError:
-            # Fallback: exclusive create + copy
+            # Fallback: exclusive create + buffered copy
             fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             try:
-                with open(tmp, "rb") as src_f:
-                    chunk = src_f.read()
-                os.write(fd, chunk)
+                with os.fdopen(fd, "wb") as target, open(tmp_path, "rb") as source:
+                    shutil.copyfileobj(source, target)
             except Exception:
-                # Clean up the incomplete destination we just created
-                os.close(fd)
+                # Clean up incomplete destination
                 with contextlib.suppress(OSError):
                     dest.unlink(missing_ok=True)
                 raise
-            else:
-                os.close(fd)
     finally:
-        # Always remove the temp file
         with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)

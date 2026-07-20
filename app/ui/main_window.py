@@ -156,6 +156,11 @@ class MainWindow(QMainWindow):
             self._batch_editor.confirm_button.setEnabled(
                 len(self._batch_editor.photo_ids) > 0
             )
+            self._restore_export_button()
+
+    def _restore_export_button(self) -> None:
+        filtered = filter_photos(self._all_photos, self._filters)
+        self._export_btn.set_record_count(len(filtered))
 
     # ------------------------------------------------------------------
     # internal
