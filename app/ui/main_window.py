@@ -393,13 +393,23 @@ class MainWindow(QMainWindow):
             try:
                 from app.domain.models import ArchiveBatchResult
                 result: ArchiveBatchResult = r  # type: ignore[assignment]
+                msgs: list[str] = []
+                if result.succeeded:
+                    msgs.append(f"成功: {len(result.succeeded)} 张")
+                if result.failed:
+                    msgs.append(f"失败: {len(result.failed)} 张")
+                if result.unexecuted:
+                    msgs.append(f"未执行: {len(result.unexecuted)} 张")
                 if result.failed:
                     detail = "\n".join(
-                        f"{item.photo_id}: {item.reason}" for item in result.failed
+                        f"{item.photo_id}: {item.reason}"
+                        for item in result.failed
                     )
-                    QMessageBox.warning(self, "归档失败", detail)
-                if result.stopped_early:
-                    QMessageBox.warning(self, "归档中断", "批次已提前停止。")
+                    msgs.append(f"\n失败详情:\n{detail}")
+                if msgs:
+                    QMessageBox.information(
+                        self, "归档完成", "\n".join(msgs),
+                    )
                 self._refresh()
             finally:
                 self._set_busy(False)

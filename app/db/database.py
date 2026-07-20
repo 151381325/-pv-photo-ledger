@@ -201,15 +201,18 @@ class Database:
             )
 
     def update_archive_info(
-        self, photo_id: str, new_file_name: str, archived_path: Path, status: str,
+        self, photo_id: str, new_file_name: str, archived_path: Path,
+        status: ArchiveStatus,
     ) -> None:
         now = _now_iso()
         with self._conn:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE photos SET new_file_name = ?, archived_path = ?, "
                 "archive_status = ?, updated_at = ? WHERE id = ?",
-                (new_file_name, str(archived_path), status, now, photo_id),
+                (new_file_name, str(archived_path), status.value, now, photo_id),
             )
+        if cur.rowcount == 0:
+            raise ValueError(f"记录不存在: {photo_id}")
 
     def delete_photo(self, photo_id: str) -> Path:
         row = self._conn.execute(

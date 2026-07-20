@@ -25,7 +25,7 @@ class ArchiveDialog(QDialog):
 
         count = len(photos)
         self._count_label = QLabel(f"将归档 {count} 张照片")
-        self._warning_label = QLabel("归档只复制照片，不会删除或修改原始照片。")
+        self._warning_label = QLabel("归档只复制照片，不删除也不修改原始照片。")
         self._root_label = QLabel("未选择归档目录")
         self._example_label = QLabel("")
 

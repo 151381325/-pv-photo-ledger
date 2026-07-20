@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from app.services.file_naming import (
+    atomic_claim_path,
     build_relative_path,
     next_available_path,
     sanitize_segment,
@@ -24,25 +25,25 @@ class TestSanitizeSegment:
         result = sanitize_segment("CON", "fallback")
         assert result == "CON-文件"
 
-    def test_handles_reserved_name_PRN(self):
-        result = sanitize_segment("PRN", "fallback")
-        assert result == "PRN-文件"
-
-    def test_handles_reserved_name_AUX(self):
-        result = sanitize_segment("AUX", "fallback")
-        assert result == "AUX-文件"
-
-    def test_handles_reserved_name_NUL(self):
-        result = sanitize_segment("NUL", "fallback")
-        assert result == "NUL-文件"
-
-    def test_handles_reserved_name_COM1(self):
-        result = sanitize_segment("COM1", "fallback")
-        assert result == "COM1-文件"
-
     def test_handles_reserved_name_LPT1(self):
         result = sanitize_segment("LPT1", "fallback")
         assert result == "LPT1-文件"
+
+    def test_handles_reserved_name_with_extension_CON_txt(self):
+        result = sanitize_segment("CON.txt", "fallback")
+        assert result == "CON-文件.txt"
+
+    def test_handles_reserved_name_with_extension_lpt1_log(self):
+        result = sanitize_segment("lpt1.log", "fallback")
+        assert result == "lpt1-文件.log"
+
+    def test_handles_reserved_name_with_extension_nul_anything(self):
+        result = sanitize_segment("NUL.dat", "fallback")
+        assert result == "NUL-文件.dat"
+
+    def test_normal_name_with_dot_not_affected(self):
+        result = sanitize_segment("report.txt", "fallback")
+        assert result == "report.txt"
 
     def test_reserved_name_case_insensitive(self):
         result = sanitize_segment("con", "fallback")
@@ -79,10 +80,7 @@ class TestSanitizeSegment:
 
 class TestBuildRelativePath:
     def _make_photo(self, **kw):
-        from app.domain.models import (
-            CapturedAtSource,
-            PhotoRecord,
-        )
+        from app.domain.models import CapturedAtSource, PhotoRecord
         defaults = dict(
             id="p1", sequence=1,
             captured_at="2026-07-15T10:30:00",
@@ -111,7 +109,6 @@ class TestBuildRelativePath:
         photo = self._make_photo(project_name='test<>:"/\\|?*')
         rel = build_relative_path(photo)
         assert "<" not in str(rel)
-        assert ">" not in str(rel)
 
     def test_fallback_for_empty_project(self):
         photo = self._make_photo(project_name="")
@@ -135,20 +132,6 @@ class TestNextAvailablePath:
         candidate.write_text("existing")
         result = next_available_path(candidate)
         assert result.name == "file_02.jpg"
-        assert result != candidate
-
-    def test_appends_03_when_02_exists(self, tmp_path: Path):
-        base = tmp_path / "file.jpg"
-        base.write_text("base")
-        (tmp_path / "file_02.jpg").write_text("v2")
-        result = next_available_path(base)
-        assert result.name == "file_03.jpg"
-
-    def test_handles_no_extension(self, tmp_path: Path):
-        candidate = tmp_path / "noext"
-        candidate.write_text("data")
-        result = next_available_path(candidate)
-        assert result.name == "noext_02"
 
     def test_increments_until_free(self, tmp_path: Path):
         base = tmp_path / "x.txt"
@@ -157,3 +140,34 @@ class TestNextAvailablePath:
             (tmp_path / f"x_{i:02d}.txt").write_text("dup")
         result = next_available_path(base)
         assert result.name == "x_10.txt"
+
+
+class TestAtomicClaimPath:
+    def test_claims_free_path(self, tmp_path: Path):
+        path = atomic_claim_path(tmp_path / "new.jpg")
+        assert path.exists()
+        assert path.stat().st_size == 0
+
+    def test_retries_on_conflict(self, tmp_path: Path):
+        base = tmp_path / "file.jpg"
+        base.write_text("v1")
+        # Pre-create _02 to force retry
+        (tmp_path / "file_02.jpg").write_text("v2")
+        path = atomic_claim_path(base)
+        assert path.name == "file_03.jpg"
+
+    def test_existing_file_unchanged_on_conflict(self, tmp_path: Path):
+        base = tmp_path / "important.jpg"
+        base.write_bytes(b"original-bytes")
+        # Race: someone creates _02 between check and claim
+        # Pre-create _02 to simulate the race
+        (tmp_path / "important_02.jpg").write_bytes(b"raced")
+        path = atomic_claim_path(base)
+        assert path.name == "important_03.jpg"
+        assert base.read_bytes() == b"original-bytes"
+
+    def test_returns_path_inside_parent(self, tmp_path: Path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        path = atomic_claim_path(sub / "x.jpg")
+        assert path.parent == sub

@@ -79,4 +79,5 @@ class ArchiveItemResult:
 class ArchiveBatchResult:
     succeeded: tuple[ArchiveItemResult, ...]
     failed: tuple[ArchiveItemResult, ...]
+    unexecuted: tuple[ArchiveItemResult, ...] = ()
     stopped_early: bool = False
