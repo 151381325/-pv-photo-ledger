@@ -1,4 +1,3 @@
-import contextlib
 import os
 import re
 from pathlib import Path
@@ -103,6 +102,14 @@ class Claim:
             return
         self._closed = True
         if self._fd >= 0:
-            with contextlib.suppress(OSError):
+            try:
                 os.close(self._fd)
+            except OSError:
+                self._fd = -1
+                exc_type, exc_value, _ = args
+                if exc_type is not None:
+                    # Don't mask the original exception — ignore close error
+                    pass
+                else:
+                    raise  # normal exit: close failure is diagnostic
             self._fd = -1

@@ -411,25 +411,24 @@ class TestDbCloseWarnings:
 
 
 class TestConcurrentArchive:
-    def test_two_threads_produce_original_and_02(self, tmp_path: Path):
-        """Two concurrent archives with same candidate → {original, _02}, both byte-identical."""
+    def test_two_threads_produce_original_and_02(self, tmp_path: Path, monkeypatch):
+        """Two concurrent archives with same candidate → {original, _02}, byte-identical."""
         db_path = tmp_path / "ledger.db"
         db = Database.open(db_path)
         cache = ThumbnailCache(tmp_path / "thumbs")
-        # Different content for each source
         from PIL import Image as PILImg
         src_a = tmp_path / "a.jpg"
         src_b = tmp_path / "b.jpg"
-        img_a = PILImg.new("RGB", (20, 20), color=(255, 0, 0))
-        img_b = PILImg.new("RGB", (20, 20), color=(0, 255, 0))
-        img_a.save(src_a)
-        img_b.save(src_b)
+        PILImg.new("RGB", (20, 20), color=(255, 0, 0)).save(src_a)
+        PILImg.new("RGB", (20, 20), color=(0, 255, 0)).save(src_b)
         bytes_a = src_a.read_bytes()
         bytes_b = src_b.read_bytes()
-        assert bytes_a != bytes_b, "sources must differ"
+        assert bytes_a != bytes_b
+        expected_bytes_by_id = {"pa": bytes_a, "pb": bytes_b}
+        orig_bytes = {"pa": bytes_a, "pb": bytes_b, "src_a": bytes_a, "src_b": bytes_b}
+
         thumb_a = cache.create("pa", src_a)
         thumb_b = cache.create("pb", src_b)
-        # Both photos produce the SAME candidate filename
         pa = _make_photo("pa", src_a, thumb_a, process="P", area="X", array_name="Y")
         pb = _make_photo("pb", src_b, thumb_b, process="P", area="X", array_name="Y")
         db.insert_photo(pa)
@@ -438,17 +437,28 @@ class TestConcurrentArchive:
         archive_root.mkdir()
 
         results: dict[str, tuple] = {}
-        ready = threading.Event()
+        barrier = threading.Barrier(2, timeout=10)
 
-        def do_archive(photo, expected_bytes):
-            svc = ArchiveService(lambda: Database.open(db_path))
-            ready.set()
-            r = svc.archive((photo,), archive_root)
-            results[photo.id] = (r, expected_bytes)
+        import shutil
+        orig_copy2 = shutil.copy2
+
+        def synced_copy2(src, dst):
+            """Both threads rendezvous inside copy2 to ensure concurrent claims."""
+            barrier.wait()
+            return orig_copy2(src, dst)
+
+        monkeypatch.setattr(shutil, "copy2", synced_copy2)
 
         photos = tuple(db.list_photos())
-        t1 = threading.Thread(target=do_archive, args=(photos[0], bytes_a))
-        t2 = threading.Thread(target=do_archive, args=(photos[1], bytes_b))
+        assert {p.id for p in photos} == {"pa", "pb"}
+
+        def do_archive(photo):
+            svc = ArchiveService(lambda: Database.open(db_path))
+            r = svc.archive((photo,), archive_root)
+            results[photo.id] = (r, expected_bytes_by_id[photo.id])
+
+        t1 = threading.Thread(target=do_archive, args=(photos[0],))
+        t2 = threading.Thread(target=do_archive, args=(photos[1],))
         t1.start()
         t2.start()
         t1.join(timeout=10)
@@ -458,15 +468,21 @@ class TestConcurrentArchive:
         assert not t1.is_alive()
         assert not t2.is_alive()
 
-        dests = {}
+        names = set()
         for pid, (r, expected) in results.items():
             assert len(r.succeeded) == 1, f"{pid} must succeed"
             dest = r.succeeded[0].destination
-            dests[pid] = dest
+            names.add(dest.name)
             assert dest.read_bytes() == expected, f"{pid} bytes mismatch"
+            assert r.failed == ()
+            assert r.unexecuted == ()
 
-        names = {d.name for d in dests.values()}
-        assert len(names) == 2, f"expected 2 unique names, got {names}"
+        assert len(names) == 2
+        assert "a_0001.jpg" in names or any("_02" in n for n in names), f"got {names}"
+
+        # All source bytes unchanged
+        assert src_a.read_bytes() == orig_bytes["src_a"]
+        assert src_b.read_bytes() == orig_bytes["src_b"]
 
 
 class TestStaticSafety:

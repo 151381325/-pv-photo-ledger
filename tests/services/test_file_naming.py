@@ -1,5 +1,9 @@
+import contextlib
+import os
 import threading
 from pathlib import Path
+
+import pytest
 
 from app.services.file_naming import (
     Claim,
@@ -147,25 +151,76 @@ class TestClaim:
             assert claim.path.parent == sub
 
     def test_fd_closed_after_normal_exit(self, tmp_path: Path):
+        saved_fd: int = -1
         with Claim(tmp_path / "f.jpg") as claim:
-            pass
-        # Can't easily verify fd is closed, but the file exists and can be reopened
+            saved_fd = claim._fd
+            assert saved_fd >= 0
         assert claim.path.exists()
-        with open(claim.path, "w") as f:
-            f.write("ok")
-        assert claim.path.read_text() == "ok"
+        with pytest.raises(OSError):
+            os.fstat(saved_fd)
 
     def test_fd_closed_after_exception(self, tmp_path: Path):
-        try:
-            with Claim(tmp_path / "f.jpg") as claim:
-                raise RuntimeError("boom")
-        except RuntimeError:
-            pass
-        # File still exists — fd was released, so we can open for write
+        saved_fd: int = -1
+        with pytest.raises(RuntimeError, match="boom"), Claim(tmp_path / "f.jpg") as claim:
+            saved_fd = claim._fd
+            raise RuntimeError("boom")
         assert claim.path.exists()
-        with open(claim.path, "w") as f:
-            f.write("recovered")
-        assert claim.path.read_text() == "recovered"
+        with pytest.raises(OSError):
+            os.fstat(saved_fd)
+
+    def test_close_failure_on_normal_exit_raises(self, tmp_path: Path, monkeypatch):
+        """If os.close fails during normal exit, the error propagates."""
+        import app.services.file_naming as fn_mod
+        orig_close = os.close
+        saved_fds: list[int] = []
+
+        def fail_close(fd):
+            saved_fds.append(fd)
+            raise OSError("simulated close failure")
+
+        monkeypatch.setattr(fn_mod.os, "close", fail_close)
+        try:
+            with (
+                pytest.raises(OSError, match="simulated close failure"),
+                Claim(tmp_path / "f.jpg"),
+            ):
+                pass
+        finally:
+            for fd in saved_fds:
+                with contextlib.suppress(OSError):
+                    orig_close(fd)
+
+    def test_close_failure_with_business_exception_not_masked(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        import app.services.file_naming as fn_mod
+        orig_close = os.close
+        saved_fds: list[int] = []
+
+        def fail_close(fd):
+            saved_fds.append(fd)
+            raise OSError("close failed")
+
+        monkeypatch.setattr(fn_mod.os, "close", fail_close)
+        try:
+            with (
+                pytest.raises(RuntimeError, match="business error"),
+                Claim(tmp_path / "f.jpg"),
+            ):
+                raise RuntimeError("business error")
+        finally:
+            for fd in saved_fds:
+                with contextlib.suppress(OSError):
+                    orig_close(fd)
+
+    def test_double_exit_is_safe(self, tmp_path: Path):
+        class DoubleExitTest(Exception):
+            pass
+
+        claim = Claim(tmp_path / "f.jpg")
+        claim.__enter__()
+        claim.__exit__(None, None, None)  # first exit: closes fd
+        claim.__exit__(None, None, None)  # second exit: no-op
 
     def test_two_threads_race_same_candidate(self, tmp_path: Path):
         results: list[Path] = []
