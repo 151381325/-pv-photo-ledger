@@ -14,12 +14,14 @@ from PySide6.QtWidgets import (
 
 from app.domain.models import PhotoPatch, PhotoRecord
 from app.services.archive_service import ArchiveService
+from app.services.excel_export import build_workbook, save_workbook_exclusive
 from app.services.import_service import ImportService
 from app.services.thumbnail_cache import ThumbnailCache
 from app.ui.ledger_controller import ConnectionFactory, LedgerController
 from app.ui.ledger_filters import LedgerFilters, filter_photos
 from app.ui.widgets.archive_dialog import ArchiveDialog
 from app.ui.widgets.batch_editor import BatchEditor
+from app.ui.widgets.export_button import ExportButton
 from app.ui.widgets.import_button import ImportButton
 from app.ui.widgets.ledger_filters import LedgerFilterWidget
 from app.ui.widgets.ledger_table import LedgerTable
@@ -55,11 +57,12 @@ class MainWindow(QMainWindow):
         self._table_btn = QPushButton("列表视图")
         self._delete_btn = QPushButton("删除选中")
         self._archive_btn = QPushButton("归档照片")
+        self._export_btn = ExportButton()
 
         self._status_label = QLabel("")
         self._toolbar_buttons = [
             self.import_button, self._grid_btn, self._table_btn,
-            self._delete_btn, self._archive_btn,
+            self._delete_btn, self._archive_btn, self._export_btn,
         ]
 
         toolbar = QHBoxLayout()
@@ -68,6 +71,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._table_btn)
         toolbar.addWidget(self._delete_btn)
         toolbar.addWidget(self._archive_btn)
+        toolbar.addWidget(self._export_btn)
         toolbar.addWidget(self._status_label)
         toolbar.addStretch()
 
@@ -131,6 +135,7 @@ class MainWindow(QMainWindow):
         self._table_btn.clicked.connect(lambda: self._stack.setCurrentIndex(1))
         self._delete_btn.clicked.connect(self._on_delete)
         self._archive_btn.clicked.connect(self._on_archive)
+        self._export_btn.export_requested.connect(self._on_export)
 
         # --- initial refresh ---
         self._refresh()
@@ -175,6 +180,7 @@ class MainWindow(QMainWindow):
             self._syncing_selection = False
 
         self._sync_batch_editor()
+        self._export_btn.set_record_count(len(filtered))
 
     def _sync_batch_editor(self) -> None:
         if self._selected_ids:
@@ -422,6 +428,38 @@ class MainWindow(QMainWindow):
         def _on_error(msg: str) -> None:
             try:
                 QMessageBox.warning(self, "归档失败", msg)
+            finally:
+                self._set_busy(False)
+
+        self._runner.run(_task, on_finished=_on_done, on_error=_on_error)
+
+    # ------------------------------------------------------------------
+    # export
+    # ------------------------------------------------------------------
+
+    def _on_export(self, path: Path) -> None:
+        filtered = filter_photos(self._all_photos, self._filters)
+        if not filtered:
+            return
+
+        self._set_busy(True)
+
+        def _task() -> None:
+            wb = build_workbook(filtered)
+            save_workbook_exclusive(wb, path)
+
+        def _on_done(_: object) -> None:
+            try:
+                QMessageBox.information(
+                    self, "导出完成",
+                    f"施工照片台账已导出到:\n{path}",
+                )
+            finally:
+                self._set_busy(False)
+
+        def _on_error(msg: str) -> None:
+            try:
+                QMessageBox.warning(self, "导出失败", msg)
             finally:
                 self._set_busy(False)
 
