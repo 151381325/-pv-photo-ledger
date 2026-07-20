@@ -100,7 +100,7 @@ class TestFilterProcess:
 
 class TestFilterArchiveStatus:
     def test_filter_by_archive_status(self):
-        result = filter_photos(PHOTOS, LedgerFilters(archive_status="archived"))
+        result = filter_photos(PHOTOS, LedgerFilters(archive_status="已归档"))
         assert len(result) == 1
         assert result[0].id == "p3"
 

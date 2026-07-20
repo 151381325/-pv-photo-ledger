@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS photos (
     new_file_name       TEXT NOT NULL DEFAULT '',
     archived_path       TEXT,
     notes               TEXT NOT NULL DEFAULT '',
-    archive_status      TEXT NOT NULL DEFAULT 'pending',
+    archive_status      TEXT NOT NULL DEFAULT '待归档',
     created_at          TEXT NOT NULL DEFAULT '',
     updated_at          TEXT NOT NULL DEFAULT ''
 );

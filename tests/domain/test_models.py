@@ -91,7 +91,7 @@ class TestEnums:
         assert CapturedAtSource.FILE_MODIFIED == "fileModified"
 
     def test_archive_status_values(self):
-        assert ArchiveStatus.PENDING == "pending"
-        assert ArchiveStatus.ARCHIVED == "archived"
-        assert ArchiveStatus.MISSING == "missing"
-        assert ArchiveStatus.FAILED == "failed"
+        assert ArchiveStatus.PENDING == "待归档"
+        assert ArchiveStatus.ARCHIVED == "已归档"
+        assert ArchiveStatus.MISSING == "缺失"
+        assert ArchiveStatus.FAILED == "失败"

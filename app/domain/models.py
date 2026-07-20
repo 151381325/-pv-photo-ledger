@@ -9,10 +9,10 @@ class CapturedAtSource(StrEnum):
 
 
 class ArchiveStatus(StrEnum):
-    PENDING = "pending"
-    ARCHIVED = "archived"
-    MISSING = "missing"
-    FAILED = "failed"
+    PENDING = "待归档"
+    ARCHIVED = "已归档"
+    MISSING = "缺失"
+    FAILED = "失败"
 
 
 @dataclass(frozen=True, slots=True)

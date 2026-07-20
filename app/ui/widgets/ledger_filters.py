@@ -24,7 +24,7 @@ class LedgerFilterWidget(QWidget):
         self._array = QLineEdit()
         self._process = QLineEdit()
         self._status = QComboBox()
-        self._status.addItems(["", "pending", "archived", "missing", "failed"])
+        self._status.addItems(["", "待归档", "已归档", "缺失", "失败"])
         self._keyword = QLineEdit()
         self._keyword.setPlaceholderText("搜索文件名、说明、备注")
 

@@ -50,7 +50,7 @@ class LedgerTable(QWidget):
             self._table.setItem(row, 5, QTableWidgetItem(photo.array_name))
             self._table.setItem(row, 6, QTableWidgetItem(photo.process))
             status = QTableWidgetItem(photo.archive_status.value)
-            if photo.archive_status.value == "missing":
+            if photo.archive_status.value == "缺失":
                 status.setForeground(QColor("red"))
             self._table.setItem(row, 7, status)
         self._table.resizeColumnsToContents()
