@@ -1,14 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
 
-# SPECPATH is the directory containing this spec file
+from PyInstaller.utils.hooks import collect_data_files
+
+# PyInstaller sets SPECPATH to the directory containing this .spec file
+# (e.g. D:\...\pv-photo-ledger\packaging), not the file path itself.
+# Therefore .parent gives the project root — do NOT change to .parent.parent.
 _PROJECT_ROOT = Path(SPECPATH).resolve().parent
 
 a = Analysis(
     [str(_PROJECT_ROOT / "app" / "main.py")],
     pathex=[str(_PROJECT_ROOT)],
     binaries=[],
-    datas=[],
+    datas=collect_data_files("PySide6"),
     hiddenimports=[
         "openpyxl",
         "PIL",

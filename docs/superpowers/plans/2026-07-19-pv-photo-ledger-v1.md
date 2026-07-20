@@ -678,7 +678,7 @@ git commit -m "feat: export construction photo ledger to Excel"
 
 - [ ] **Step 1: 创建 onedir spec**
 
-packaging/pv-photo-ledger.spec 使用 Analysis(["app/main.py"])、collect_data_files("PySide6")、COLLECT；EXE 名为 光伏施工照片台账，console=False。不得使用 onefile。spec 中项目根目录通过 Path(SPECPATH).parent.parent 计算，不写用户绝对路径。
+packaging/pv-photo-ledger.spec 使用 Analysis(["app/main.py"])、collect_data_files("PySide6")、COLLECT；EXE 名为 光伏施工照片台账，console=False。不得使用 onefile。spec 中项目根目录通过 Path(SPECPATH).resolve().parent 计算（SPECPATH 是 packaging 目录本身，不是 spec 文件路径），不写用户绝对路径。
 
 - [ ] **Step 2: 运行全量自动验证**
 
