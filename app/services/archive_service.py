@@ -174,6 +174,7 @@ class ArchiveService:
                         reason = update_error
                         if db_close_error:
                             reason += f"; {db_close_error}"
+                            db_close_error = None  # consumed — don't warn again
                         failed.append(ArchiveItemResult(
                             photo_id=photo.id, source_path=src_path,
                             destination=destination, success=False,

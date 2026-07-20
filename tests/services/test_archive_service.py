@@ -408,6 +408,7 @@ class TestDbCloseWarnings:
             (db.list_photos()[0],), archive_root,
         )
         assert len(r.failed) == 1
+        assert len(r.warnings) == 0, "close error must not duplicate as warning"
         assert "update fail" in r.failed[0].reason
         assert "close fail" in r.failed[0].reason
 

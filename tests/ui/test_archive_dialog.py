@@ -199,9 +199,8 @@ class TestArchiveMainWindowIntegration:
             lambda *a, **kw: FakeDialog(),
         )
         window._selected_ids = {"x1"}
-        window._archive_btn.click()
-
         try:
+            window._archive_btn.click()
             qtbot.waitUntil(lambda: len(task_threads) > 0, timeout=3000)
             assert task_threads[0] is not main_thread
             assert "处理中" in window._status_label.text()

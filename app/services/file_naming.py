@@ -68,14 +68,11 @@ class Claim:
             shutil.copy2(src, claim.path)
             # verify, update DB...
 
-    The claim fd is held until the `with` block exits.
-
-    - __exit__ is idempotent (safe to call multiple times).
-    - If the `with` body raised an exception, a close failure is
-      silently dropped so the original exception is never masked.
-    - If the body completed normally but close fails, the error is
-      stored in *close_error* (str) rather than raising — the caller
-      is responsible for propagating or logging it.
+    The claim fd is held until the ``with`` block exits.  ``__exit__``
+    is idempotent.  If ``os.close`` fails the error is always recorded
+    in *close_error* — whether or not the body raised — but the body's
+    original exception is never masked or replaced.  The caller is
+    responsible for reading *close_error* and logging or propagating it.
     """
 
     def __init__(self, candidate: Path) -> None:
